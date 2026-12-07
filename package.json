@@ -1,0 +1,110 @@
+{
+  "name": "coresignal",
+  "version": "0.1.0-rc.1",
+  "description": "TypeScript SDK for the Coresignal API",
+  "keywords": [
+    "coresignal",
+    "api",
+    "sdk",
+    "company data",
+    "employee data",
+    "job data"
+  ],
+  "homepage": "https://coresignal.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Coresignal-com/coresignal-sdk-typescript.git"
+  },
+  "license": "MIT",
+  "author": "Coresignal",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist"
+  ],
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.cts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./types": {
+      "import": {
+        "types": "./dist/types.d.mts",
+        "default": "./dist/types.mjs"
+      },
+      "require": {
+        "types": "./dist/types.d.cts",
+        "default": "./dist/types.cjs"
+      }
+    },
+    "./types/company-multi-source": {
+      "import": {
+        "types": "./dist/types/company-multi-source.d.mts",
+        "default": "./dist/types/company-multi-source.mjs"
+      },
+      "require": {
+        "types": "./dist/types/company-multi-source.d.cts",
+        "default": "./dist/types/company-multi-source.cjs"
+      }
+    },
+    "./types/employee-multi-source": {
+      "import": {
+        "types": "./dist/types/employee-multi-source.d.mts",
+        "default": "./dist/types/employee-multi-source.mjs"
+      },
+      "require": {
+        "types": "./dist/types/employee-multi-source.d.cts",
+        "default": "./dist/types/employee-multi-source.cjs"
+      }
+    },
+    "./types/job-multi-source": {
+      "import": {
+        "types": "./dist/types/job-multi-source.d.mts",
+        "default": "./dist/types/job-multi-source.mjs"
+      },
+      "require": {
+        "types": "./dist/types/job-multi-source.d.cts",
+        "default": "./dist/types/job-multi-source.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "types": [
+        "./dist/types.d.cts"
+      ],
+      "types/*": [
+        "./dist/types/*.d.cts"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/core": "^0.18.5",
+    "@biomejs/biome": "2.6.10",
+    "@types/node": "^22.20.5",
+    "publint": "^0.3.25",
+    "tsdown": "^0.23.7",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  }
+}

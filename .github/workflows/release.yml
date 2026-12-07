@@ -1,0 +1,104 @@
+# Runs on every release tag. It builds and tests the package, creates the GitHub Release with the notes from the
+# release commit, and publishes to npm only once this repository is public. A release candidate, such as v0.1.0-rc.1,
+# goes under the next dist-tag, so `npm install coresignal` keeps the last final version. npm takes the package only
+# from this workflow, by trusted publishing, and adds provenance. A release tagged while the repository is private
+# publishes later: make the repository public, then re-run all jobs of that run. GitHub re-runs a run only within 30
+# days of it; after that, release the next version instead.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+      - run: npm pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: coresignal-*.tgz
+          if-no-files-found: error
+
+  github-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A re-run after the repository goes public finds the release already there.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$TAG already has a GitHub Release."
+            exit 0
+          fi
+          # The release commit's body is the version's section of CHANGELOG.md.
+          git log -1 --format=%b HEAD > notes.md
+          prerelease=()
+          case "$TAG" in *-rc.*) prerelease=(--prerelease) ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file notes.md \
+            "${prerelease[@]}"
+
+  visibility:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      public: ${{ steps.check.outputs.public }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Read when the job runs, not from the tag event, so a re-run after the repository goes public sees it. The
+        # assignment fails the step when the lookup fails; inside echo's arguments the failure would be ignored.
+        run: |
+          public=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.private | not')
+          echo "public=$public" >> "$GITHUB_OUTPUT"
+
+  npm:
+    needs: [build, visibility]
+    if: needs.visibility.outputs.public == 'true'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: package
+      - name: Publish to npm
+        env:
+          TAG: ${{ github.ref_name }}
+        # npm refuses a release candidate without a dist-tag of its own, and next keeps it out of `npm install`.
+        run: |
+          dist_tag=latest
+          case "$TAG" in *-rc.*) dist_tag=next ;; esac
+          npm publish ./coresignal-*.tgz --tag "$dist_tag"
