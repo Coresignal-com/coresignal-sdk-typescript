@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, test } from "vitest";
 import {
   type APIStatusError,
+  CreditLimitError,
   type JobMultiSource,
   NotFoundError,
   PaymentRequiredError,
@@ -281,6 +282,16 @@ describe("collectMany", () => {
     expect(result.errors.get("backend-engineer")).toBeInstanceOf(RangeError);
     expect(requests.map((request) => request.url)).toStrictEqual([`${BASE}/collect/424242?fields=id`]);
   });
+
+  test("maxCredits stops the run before a collect that would go over it", async () => {
+    const requests = stubAnswers(Response.json({ id: 424242 }, { headers: { "x-credits-charged": "1" } }));
+
+    const result = await client().jobMultiSource.collectMany([424242, 424243], { fields: ["id"], maxCredits: 1 });
+
+    expect(requests.map((request) => request.url)).toStrictEqual([`${BASE}/collect/424242?fields=id`]);
+    expect(result.notCollected).toStrictEqual([424243]);
+    expect(result.stoppedBy).toBeInstanceOf(CreditLimitError);
+  });
 });
 
 describe("searchAndCollect", () => {
@@ -302,6 +313,21 @@ describe("searchAndCollect", () => {
       `${BASE}/collect/424242?fields=id`,
       `${BASE}/collect/424243?fields=id`,
     ]);
+  });
+
+  test("maxCredits stops the run before a collect that would go over it, with its ID pending", async () => {
+    stubAnswers(
+      Response.json([424242, 424243]),
+      Response.json({ id: 424242 }, { headers: { "x-credits-charged": "1" } }),
+    );
+
+    const result = await client().jobMultiSource.searchAndCollect(
+      { match_all: {} },
+      { sort: "id", maxRecords: 2, maxCredits: 1, requestsPerSecond: 1000 },
+    );
+
+    expect(result.stoppedBy).toBeInstanceOf(CreditLimitError);
+    expect(result.resume?.pending).toStrictEqual([424243]);
   });
 });
 

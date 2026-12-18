@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,6 +10,7 @@ import {
   PaymentRequiredError,
   RequestValidationError,
   TransportError,
+  type WaitProgress,
 } from "../src/index";
 import { client, stubAnswers, stubFetch, untyped } from "./helpers";
 
@@ -182,6 +184,19 @@ describe("starting a Bulk Collect request", () => {
     await expect(client().companyMultiSource.bulkCollectIds([12345])).rejects.toBeInstanceOf(PaymentRequiredError);
   });
 
+  test("a request short of credits hints to collect fewer records", async () => {
+    stubAnswers(refused(402));
+
+    const error = await client()
+      .dataRequests.files(REQUEST_ID)
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).toHaveProperty(
+      "hint",
+      "Collect fewer records, with limit or fewer IDs, or discuss your credit needs with your account manager or explore available plans in the self-service platform.",
+    );
+  });
+
   test("the same request sent while it is still in progress throws a 409 error", async () => {
     stubAnswers(refused(409));
 
@@ -296,6 +311,156 @@ describe("waiting for the files", () => {
 
     await expect(client().dataRequests.waitForFiles(REQUEST_ID)).rejects.toBeInstanceOf(PaymentRequiredError);
     expect(clock.sleeps).toStrictEqual([]);
+  });
+
+  test("onProgress hears of each check that finds no files", async () => {
+    stubAnswers(
+      Response.json(PREPARING, { status: 202 }),
+      Response.json(PREPARING, { status: 202 }),
+      Response.json(READY),
+    );
+    const heard: WaitProgress[] = [];
+
+    const names = await client().dataRequests.waitForFiles(REQUEST_ID, {
+      onProgress: (progress) => heard.push(progress),
+    });
+
+    expect(names).toStrictEqual([FILE_NAME]);
+    expect(heard).toStrictEqual([
+      { requestId: REQUEST_ID, polls: 1, waited: 0 },
+      { requestId: REQUEST_ID, polls: 2, waited: 10_000 },
+    ]);
+  });
+
+  test("onProgress may return any value, which is ignored", async () => {
+    stubAnswers(Response.json(PREPARING, { status: 202 }), Response.json(READY));
+
+    const names = await client().dataRequests.waitForFiles(REQUEST_ID, {
+      onProgress: async ({ polls }) => polls,
+    });
+
+    expect(names).toStrictEqual([FILE_NAME]);
+  });
+
+  test("onProgress leaves no listener on a long-lived signal", async () => {
+    stubAnswers(
+      Response.json(PREPARING, { status: 202 }),
+      Response.json(PREPARING, { status: 202 }),
+      Response.json(READY),
+    );
+    const controller = new AbortController();
+
+    await client().dataRequests.waitForFiles(
+      REQUEST_ID,
+      { onProgress: () => undefined },
+      { signal: controller.signal },
+    );
+
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
+  test("onProgress is not called when the files are ready at once", async () => {
+    stubAnswers(Response.json(READY));
+    const onProgress = vi.fn();
+
+    await client().dataRequests.waitForFiles(REQUEST_ID, { onProgress });
+
+    expect(onProgress).not.toHaveBeenCalled();
+  });
+
+  test("onProgress hears of the last check before the TimeoutError", async () => {
+    stubFetch(() => Response.json(PREPARING, { status: 202 }));
+    const heard: WaitProgress[] = [];
+
+    const error = await client()
+      .dataRequests.waitForFiles(REQUEST_ID, {
+        maxWait: 15_000,
+        onProgress: (progress) => {
+          heard.push(progress);
+        },
+      })
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).toMatchObject({ name: "TimeoutError" });
+    expect(heard.map(({ polls, waited }) => [polls, waited])).toStrictEqual([
+      [1, 0],
+      [2, 10_000],
+      [3, 15_000],
+    ]);
+  });
+
+  test("onProgress gets the request ID without surrounding spaces", async () => {
+    stubAnswers(Response.json(PREPARING, { status: 202 }), Response.json(READY));
+    const heard: WaitProgress[] = [];
+
+    await client().dataRequests.waitForFiles(` ${REQUEST_ID}\n`, {
+      onProgress: (progress) => {
+        heard.push(progress);
+      },
+    });
+
+    expect(heard.map(({ requestId }) => requestId)).toStrictEqual([REQUEST_ID]);
+  });
+
+  test("aborting the signal while an async onProgress is pending ends the wait at once", async () => {
+    stubFetch(() => Response.json(PREPARING, { status: 202 }));
+    const controller = new AbortController();
+    const reason = new Error("stopped by the caller");
+
+    const error = await client()
+      .dataRequests.waitForFiles(
+        REQUEST_ID,
+        {
+          onProgress: () => {
+            setImmediate(() => controller.abort(reason));
+            return new Promise<void>(() => undefined);
+          },
+        },
+        { signal: controller.signal },
+      )
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).toBe(reason);
+  });
+
+  test("an error thrown in onProgress ends the wait and is thrown", async () => {
+    const requests = stubFetch(() => Response.json(PREPARING, { status: 202 }));
+    const stop = new Error("stop waiting");
+
+    const error = await client()
+      .dataRequests.waitForFiles(REQUEST_ID, {
+        onProgress: () => {
+          throw stop;
+        },
+      })
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).toBe(stop);
+    expect(requests).toHaveLength(1);
+    expect(clock.sleeps).toStrictEqual([]);
+  });
+
+  test("an async onProgress is awaited before the next check, and its rejection ends the wait", async () => {
+    const requests = stubFetch(() => Response.json(PREPARING, { status: 202 }));
+    const stop = new Error("stop waiting");
+    const finished: number[] = [];
+
+    const error = await client()
+      .dataRequests.waitForFiles(REQUEST_ID, {
+        onProgress: async ({ polls }) => {
+          await new Promise((resolve) => setImmediate(resolve));
+          finished.push(polls);
+          if (polls === 2) {
+            throw stop;
+          }
+        },
+      })
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).toBe(stop);
+    expect(finished).toStrictEqual([1, 2]);
+    expect(requests).toHaveLength(2);
+    expect(clock.sleeps).toStrictEqual([10_000]);
   });
 
   test.each<[Readonly<Record<string, number>>, string]>([

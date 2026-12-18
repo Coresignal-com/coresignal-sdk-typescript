@@ -1,7 +1,8 @@
-import { isObject, isRetryableTransportError, jsonBody } from "./core";
+import { isCancel, isObject, isRetryableTransportError, jsonBody } from "./core";
 import {
   AuthenticationError,
   CoresignalError,
+  CreditLimitError,
   PaymentRequiredError,
   RateLimitError,
   RequestValidationError,
@@ -25,6 +26,7 @@ const SEARCH_PAGE_LIMIT = 1000;
 const SORT_IN_QUERY = "The query has its own sort. Pass the sort as the sort parameter instead.";
 const INVALID_SORT = 'sort must be one field name, such as "_score" or "id".';
 const INVALID_MAX_RECORDS = "maxRecords must be a whole number, 1 or greater.";
+const INVALID_MAX_CREDITS = "maxCredits must be a whole number, 1 or greater.";
 const INVALID_REQUESTS_PER_SECOND = "requestsPerSecond must be greater than 0.";
 const FINISHED_RESUME =
   "resume is null: the run it came from tried every match. Leave resume out to start a new search.";
@@ -38,7 +40,7 @@ type FetchPreviewPage<Item> = (
   snapshot: true | undefined,
   snapshotToken: string | undefined,
 ) => Promise<ApiResponse<Item[]>>;
-type SearchPage = (after: Cursor, pageSize: number) => Promise<ApiResponse<number[]>>;
+type SearchPage<Id> = (after: Cursor, pageSize: number) => Promise<ApiResponse<Id[]>>;
 type StoppingError = AuthenticationError | PaymentRequiredError | RateLimitError;
 
 /**
@@ -56,18 +58,25 @@ export interface CollectManyResult<Id, T> {
    */
   readonly errors: Map<Id, CoresignalError | RangeError>;
   /**
-   * The IDs that were not tried because the run stopped at a `PaymentRequiredError`, an `AuthenticationError`, a
-   * `RateLimitError` or a third `ServerError` in a row, in the order they were given. The IDs that stopped it are in
-   * `errors`.
+   * The IDs that were not tried because the run stopped, in the order they were given. The IDs whose errors stopped it
+   * are in `errors`.
    */
   readonly notCollected: Id[];
+  /**
+   * The error that stopped the run: a `PaymentRequiredError`, an `AuthenticationError`, a `RateLimitError` or the third
+   * `ServerError` in a row, which `errors` lists too, or a `CreditLimitError` when the next collect would have gone
+   * over `maxCredits`. `null` when the run tried every ID.
+   */
+  readonly stoppedBy: CoresignalError | null;
 }
 
 /**
  * Where a `searchAndCollect` or `searchFilterAndCollect` run stopped. Pass it back as `resume` to carry on from there.
  * It is plain data, so `JSON.stringify` can keep it for a later run.
+ *
+ * @typeParam Id - The type of the IDs: a number, or a string for Posts.
  */
-export interface SearchAndCollectResume {
+export interface SearchAndCollectResume<Id extends number | string = number> {
   /** The query or the filters of the run, as they were sent. A resumed run must use the same ones. */
   readonly query: Readonly<Record<string, unknown>>;
   /** The field the run sorted by. A resumed run must use the same sort. */
@@ -77,7 +86,7 @@ export interface SearchAndCollectResume {
   /** Whether the search has pages left to fetch. */
   readonly morePages: boolean;
   /** The IDs the search found that were not collected yet, in search order. */
-  readonly pending: readonly number[];
+  readonly pending: readonly Id[];
   /** How many records the query matched, from the last search page. */
   readonly totalResults: number | null;
 }
@@ -86,15 +95,16 @@ export interface SearchAndCollectResume {
  * What `searchAndCollect` or `searchFilterAndCollect` got: the records in the order of the sort, and where to carry on.
  *
  * @typeParam T - The type of a record.
+ * @typeParam Id - The type of the IDs: a number, or a string for Posts.
  */
-export interface SearchAndCollectResult<T> {
+export interface SearchAndCollectResult<T, Id extends number | string = number> {
   /** The record of each collected ID, in the order of the sort. */
-  readonly records: Map<number, T>;
+  readonly records: Map<Id, T>;
   /**
    * The error of each ID whose record could not be collected, such as a `NotFoundError` for a record removed since the
    * search. These do not count toward `maxRecords`.
    */
-  readonly errors: Map<number, CoresignalError>;
+  readonly errors: Map<Id, CoresignalError>;
   /** How many records the query matched in all, or `null` when no search page came back. */
   readonly totalResults: number | null;
   /**
@@ -105,16 +115,31 @@ export interface SearchAndCollectResult<T> {
   readonly creditsUsed: number | null;
   /**
    * The error that stopped the run before `maxRecords`: a `PaymentRequiredError`, an `AuthenticationError`, a
-   * `RateLimitError`, a `TransportError`, a `RequestValidationError`, the third `ServerError` in a row, or an error
-   * from a search request. `null` when the run was not stopped.
+   * `RateLimitError`, a `TransportError`, a `RequestValidationError`, the third `ServerError` in a row, an error from a
+   * search request, or a `CreditLimitError` when the next collect would have gone over `maxCredits`. `null` when the
+   * run was not stopped.
    */
   readonly stoppedBy: CoresignalError | null;
   /**
    * Pass it as `resume` to carry on from where this run stopped, after an error or to collect more than `maxRecords`.
    * `null` when every match was tried.
    */
-  readonly resume: SearchAndCollectResume | null;
+  readonly resume: SearchAndCollectResume<Id> | null;
 }
+
+/**
+ * What a Posts `searchAndCollect` or `searchFilterAndCollect` got: {@link SearchAndCollectResult} with the post IDs
+ * as the strings the Posts searches return.
+ *
+ * @typeParam T - The type of a post.
+ */
+export type PostSearchAndCollectResult<T> = SearchAndCollectResult<T, string>;
+
+/**
+ * Where a Posts `searchAndCollect` or `searchFilterAndCollect` run stopped: {@link SearchAndCollectResume} with the
+ * post IDs as strings.
+ */
+export type PostSearchAndCollectResume = SearchAndCollectResume<string>;
 
 /**
  * Search results, fetched page by page as they are needed.
@@ -323,34 +348,46 @@ export async function collectMany<Id, T>(
   collect: (id: Id) => Promise<ApiResponse<T>>,
   ids: Iterable<Id>,
   key: (id: Id) => string,
+  maxCredits: number | undefined,
+  signal: AbortSignal | undefined,
 ): Promise<CollectManyResult<Id, T>> {
   checkedIds(ids);
+  const limit = new CreditLimit(maxCredits);
   const records = new Map<Id, T>();
   const errors = new Map<Id, CoresignalError | RangeError>();
   const pending = idsToCollect(ids, key, errors);
   let serverErrorsInARow = 0;
   for (const [position, id] of pending.entries()) {
+    const reached = limit.reached();
+    if (reached !== null) {
+      return { records, errors, notCollected: pending.slice(position), stoppedBy: reached };
+    }
+    let response: ApiResponse<T>;
     try {
-      records.set(id, (await collect(id)).data);
+      response = await collect(id);
     } catch (error) {
-      if (!(error instanceof CoresignalError)) {
+      if (!(error instanceof CoresignalError) || isCancel(error, signal)) {
         throw error;
       }
       errors.set(id, error);
       if (isStopping(error)) {
-        return { records, errors, notCollected: pending.slice(position + 1) };
+        return { records, errors, notCollected: pending.slice(position + 1), stoppedBy: error };
       }
       if (error instanceof ServerError) {
         serverErrorsInARow += 1;
         if (serverErrorsInARow === MAX_SERVER_ERRORS_IN_A_ROW) {
-          return { records, errors, notCollected: pending.slice(position + 1) };
+          return { records, errors, notCollected: pending.slice(position + 1), stoppedBy: error };
         }
-        continue;
+      } else {
+        serverErrorsInARow = 0;
       }
+      continue;
     }
+    limit.observe(response);
+    records.set(id, response.data);
     serverErrorsInARow = 0;
   }
-  return { records, errors, notCollected: [] };
+  return { records, errors, notCollected: [], stoppedBy: null };
 }
 
 function idsToCollect<Id>(
@@ -382,12 +419,13 @@ function idsToCollect<Id>(
   return pending;
 }
 
-export async function searchAndCollect<T>(
-  search: SearchPage,
-  collect: (id: number) => Promise<ApiResponse<T>>,
+export async function searchAndCollect<T, Id extends number | string = number>(
+  search: SearchPage<Id>,
+  collect: (id: Id) => Promise<ApiResponse<T>>,
   query: Readonly<Record<string, unknown>>,
-  params: SearchAndCollectParams,
-): Promise<SearchAndCollectResult<T>> {
+  params: SearchAndCollectParams<Id>,
+  signal?: AbortSignal,
+): Promise<SearchAndCollectResult<T, Id>> {
   const sort = params?.sort;
   const maxRecords = params?.maxRecords;
   const requestsPerSecond = params?.requestsPerSecond ?? DEFAULT_REQUESTS_PER_SECOND;
@@ -406,7 +444,14 @@ export async function searchAndCollect<T>(
   if (resume !== undefined && (!sameJson(resume.query, sent) || resume.sort !== sort)) {
     throw new RangeError(RESUME_MISMATCH);
   }
-  const run = new SearchAndCollectRun(search, collect, new Pacer(requestsPerSecond), resume);
+  const run = new SearchAndCollectRun(
+    search,
+    collect,
+    new Pacer(requestsPerSecond, signal),
+    new CreditLimit(params?.maxCredits),
+    resume,
+    signal,
+  );
   await run.run(maxRecords, Math.min(maxRecords, SEARCH_PAGE_LIMIT));
   return {
     records: run.records,
@@ -432,7 +477,7 @@ function isFinishedResume(resume: unknown): boolean {
   return resume === null;
 }
 
-function checkedSort(query: Readonly<Record<string, unknown>>, sort: unknown): asserts sort is string {
+export function checkedSort(query: Readonly<Record<string, unknown>>, sort: unknown): asserts sort is string {
   if (Object.hasOwn(query, "sort")) {
     throw new RangeError(SORT_IN_QUERY);
   }
@@ -462,16 +507,18 @@ function sameJson(left: unknown, right: unknown): boolean {
 
 class Pacer {
   readonly #interval: number;
+  readonly #signal: AbortSignal | undefined;
   #nextAt: number | undefined;
 
-  constructor(perSecond: number) {
+  constructor(perSecond: number, signal: AbortSignal | undefined) {
     this.#interval = 1000 / perSecond;
+    this.#signal = signal;
   }
 
   async wait(): Promise<void> {
     let now = monotonic();
     if (this.#nextAt !== undefined && now < this.#nextAt) {
-      await sleep(this.#nextAt - now);
+      await sleep(this.#nextAt - now, this.#signal);
       now = this.#nextAt;
     }
     this.#nextAt = now + this.#interval;
@@ -495,31 +542,65 @@ class CreditsUsed {
   }
 }
 
-class SearchAndCollectRun<T> {
-  readonly records: Map<number, T> = new Map();
-  readonly errors: Map<number, CoresignalError> = new Map();
+class CreditLimit {
+  readonly #maxCredits: number | undefined;
+  #charged = 0;
+  #lastCollect = 0;
+
+  constructor(maxCredits: number | undefined) {
+    if (maxCredits !== undefined && !(Number.isInteger(maxCredits) && maxCredits >= 1)) {
+      throw new RangeError(INVALID_MAX_CREDITS);
+    }
+    this.#maxCredits = maxCredits;
+  }
+
+  observe(collected: ApiResponse<unknown>): void {
+    if (collected.creditsCharged === null) {
+      return;
+    }
+    this.#charged += collected.creditsCharged;
+    this.#lastCollect = collected.creditsCharged;
+  }
+
+  reached(): CreditLimitError | null {
+    if (this.#maxCredits === undefined || this.#charged + this.#lastCollect <= this.#maxCredits) {
+      return null;
+    }
+    return new CreditLimitError({ maxCredits: this.#maxCredits, creditsCharged: this.#charged });
+  }
+}
+
+class SearchAndCollectRun<T, Id extends number | string> {
+  readonly records: Map<Id, T> = new Map();
+  readonly errors: Map<Id, CoresignalError> = new Map();
   readonly credits: CreditsUsed = new CreditsUsed();
-  readonly pending: number[];
+  readonly pending: Id[];
   after: string | number | null;
   morePages: boolean;
   totalResults: number | null;
   stoppedBy: CoresignalError | null = null;
-  readonly #search: SearchPage;
-  readonly #collect: (id: number) => Promise<ApiResponse<T>>;
+  readonly #search: SearchPage<Id>;
+  readonly #collect: (id: Id) => Promise<ApiResponse<T>>;
   readonly #pacer: Pacer;
-  readonly #seen: Set<number>;
-  #serverErrorsInARow: number[] = [];
+  readonly #limit: CreditLimit;
+  readonly #signal: AbortSignal | undefined;
+  readonly #seen: Set<Id>;
+  #serverErrorsInARow: Id[] = [];
 
   constructor(
-    search: SearchPage,
-    collect: (id: number) => Promise<ApiResponse<T>>,
+    search: SearchPage<Id>,
+    collect: (id: Id) => Promise<ApiResponse<T>>,
     pacer: Pacer,
-    resume: SearchAndCollectResume | undefined,
+    limit: CreditLimit,
+    resume: SearchAndCollectResume<Id> | undefined,
+    signal: AbortSignal | undefined,
   ) {
     this.#search = search;
     this.#collect = collect;
     this.#pacer = pacer;
-    this.pending = [...(resume?.pending ?? [])];
+    this.#limit = limit;
+    this.#signal = signal;
+    this.pending = [...new Set(resume?.pending ?? [])];
     this.after = resume?.after ?? null;
     this.morePages = resume?.morePages ?? true;
     this.totalResults = resume?.totalResults ?? null;
@@ -528,23 +609,32 @@ class SearchAndCollectRun<T> {
 
   async run(maxRecords: number, pageSize: number): Promise<void> {
     while (this.records.size < maxRecords && this.stoppedBy === null) {
+      if (this.pending.length === 0 && !this.morePages) {
+        return;
+      }
+      this.stoppedBy = this.#limit.reached();
+      if (this.stoppedBy !== null) {
+        return;
+      }
       if (this.pending.length > 0) {
         await this.#collectNext();
-      } else if (this.morePages) {
-        await this.#searchNext(pageSize);
       } else {
-        return;
+        await this.#searchNext(pageSize);
       }
     }
   }
 
   async #searchNext(pageSize: number): Promise<void> {
     await this.#pacer.wait();
-    let page: ApiResponse<number[]>;
+    let page: ApiResponse<Id[]>;
     try {
       page = await this.#search(this.after ?? undefined, pageSize);
     } catch (error) {
-      if (!(error instanceof CoresignalError) || (error instanceof RequestValidationError && this.records.size === 0)) {
+      if (
+        !(error instanceof CoresignalError) ||
+        isCancel(error, this.#signal) ||
+        (error instanceof RequestValidationError && this.records.size === 0)
+      ) {
         throw error;
       }
       this.stoppedBy = error;
@@ -584,11 +674,12 @@ class SearchAndCollectRun<T> {
     }
     this.#serverErrorsInARow = [];
     this.credits.observe(response);
+    this.#limit.observe(response);
     this.records.set(id, response.data);
   }
 
-  #failed(id: number, error: unknown): void {
-    if (!(error instanceof CoresignalError)) {
+  #failed(id: Id, error: unknown): void {
+    if (!(error instanceof CoresignalError) || isCancel(error, this.#signal)) {
       throw error;
     }
     if (isStopping(error)) {

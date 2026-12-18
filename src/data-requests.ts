@@ -1,10 +1,11 @@
 import type { FileHandle } from "node:fs/promises";
-import { fileNameSegment, isObject, MAX_TIMEOUT, positiveWholeNumber, requestIdSegment } from "./core";
+import { fileNameSegment, isCancel, isObject, MAX_TIMEOUT, positiveWholeNumber, requestIdSegment } from "./core";
+import { CoresignalError, NoRecordsError, NotFoundError } from "./errors";
 import { checkedIds, checkedIdType } from "./paging";
 import type { Destination, DownloadFile, RequestOptions, SendRequest } from "./request";
 import type { ApiResponse } from "./response";
 import { monotonic, sleep } from "./timing";
-import type { DataRequestFiles } from "./types";
+import type { DataRequestCreated, DataRequestFiles } from "./types";
 
 const BASE_PATH = "/cdapi/v2/data_requests";
 const DEFAULT_POLL_INTERVAL = 10_000;
@@ -15,6 +16,22 @@ const INVALID_DESTINATION = "destination must be a path, a file: URL or a Writab
 const LOCKED_DESTINATION = "destination is locked by a writer; release it before the download.";
 const DESTINATION_IS_FOLDER = "destination is a folder; pass the path of the file to save in it.";
 const INVALID_BULK_ID = `Every ID must be a positive whole number of at most ${Number.MAX_SAFE_INTEGER}, or a string of its digits;`;
+const BULK_IDS_PER_REQUEST = 10_000;
+const NO_REQUEST_ID = "The API started the data request without a request_id.";
+const STARTED_REQUEST =
+  "Data request {requestId} was started, so client.dataRequests can still wait for it and download its files. " +
+  "It failed: ";
+const NEWLINE = 0x0a;
+
+/** How a wait for a Bulk Collect request's files is going, passed to `onProgress` after each check. */
+export interface WaitProgress {
+  /** The `request_id` of the request being waited for. */
+  readonly requestId: string;
+  /** How many times its files have been checked so far, this check included. */
+  readonly polls: number;
+  /** Milliseconds since the wait for this request began. */
+  readonly waited: number;
+}
 
 /** Settings of {@link DataRequests.waitForFiles}. */
 export interface WaitForFilesParams {
@@ -22,6 +39,13 @@ export interface WaitForFilesParams {
   readonly pollInterval?: number | undefined;
   /** Milliseconds to wait in total before giving up. Defaults to 1800000, half an hour. */
   readonly maxWait?: number | undefined;
+  /**
+   * Called with a {@link WaitProgress} after each check that finds the files not ready yet. A promise it returns is
+   * awaited before the next check, and the time it takes counts toward `maxWait`, which does not interrupt it; a
+   * `signal` that aborts meanwhile ends the wait at once. An error it throws, or a promise it returns that rejects,
+   * ends the wait and is thrown.
+   */
+  readonly onProgress?: ((progress: WaitProgress) => unknown) | undefined;
 }
 
 /**
@@ -29,7 +53,8 @@ export interface WaitForFilesParams {
  *
  * Reach it as `client.dataRequests`. Start a request with `bulkCollectIds` or `bulkCollectEsDsl` on a dataset, such as
  * `client.companyMultiSource`, and pass the `request_id` it returns to these functions. Every function also takes
- * request options with `timeout` and `maxRetries`, to override the client's settings for its requests.
+ * request options for its requests: `timeout` and `maxRetries` override the client's settings, and `signal` cancels
+ * them.
  *
  * @example
  * ```ts
@@ -64,7 +89,7 @@ export class DataRequests {
    *   is being prepared, the status is 202 and there is no `data_request_files`.
    * @throws RangeError When `requestId` is not a request ID.
    * @throws PaymentRequiredError When the account does not have enough credits for the request.
-   * @throws NotFoundError When the request matched no records.
+   * @throws NotFoundError When the request matched no records, or more than 30 days have passed since the request.
    * @throws RequestValidationError When the request matched more than 10,000 records.
    */
   async files(requestId: string, options?: RequestOptions): Promise<ApiResponse<DataRequestFiles>> {
@@ -74,32 +99,36 @@ export class DataRequests {
   /**
    * Wait until a Bulk Collect request's data is ready, and get the names of its files.
    *
-   * Calls `files` every `pollInterval` milliseconds until the API lists the files. An error from `files`, such as a
-   * `PaymentRequiredError`, is thrown at once.
+   * Calls `files` every `pollInterval` milliseconds until the API lists the files, and `onProgress` after each check
+   * that finds them not ready yet. An error from `files`, such as a `PaymentRequiredError`, or from `onProgress`, is
+   * thrown at once.
    *
    * @param requestId - The `request_id` a bulk collect function returned.
-   * @param params - Milliseconds between two checks, and in total before giving up.
+   * @param params - Milliseconds between two checks and in total before giving up, and a function to call after each
+   *   check that finds the files not ready yet.
    * @param options - Settings that override the client's for each request.
    * @returns The names of the files, to pass to `download`.
    * @throws RangeError When `requestId` is not a request ID, `pollInterval` is not greater than 0 and at most
    *   2147483647, or `maxWait` is not greater than 0.
+   * @throws NotFoundError When the request matched no records, or more than 30 days have passed since the request.
    * @throws DOMException A `TimeoutError` when the files are not ready after `maxWait` milliseconds. The request keeps
    *   running, so calling `waitForFiles` again waits for the same request.
    */
   async waitForFiles(requestId: string, params: WaitForFilesParams = {}, options?: RequestOptions): Promise<string[]> {
-    const pollInterval = params.pollInterval ?? DEFAULT_POLL_INTERVAL;
-    const maxWait = params.maxWait ?? DEFAULT_MAX_WAIT;
-    if (!(pollInterval > 0 && pollInterval <= MAX_TIMEOUT)) {
-      throw new RangeError(INVALID_POLL_INTERVAL);
-    }
-    if (!(maxWait > 0)) {
-      throw new RangeError(INVALID_MAX_WAIT);
-    }
-    const deadline = monotonic() + maxWait;
+    const { pollInterval, maxWait } = checkedWait(params);
+    const started = monotonic();
+    const deadline = started + maxWait;
+    let polls = 0;
     for (;;) {
       const names = fileNames((await this.files(requestId, options)).data);
       if (names.length > 0) {
         return names;
+      }
+      polls += 1;
+      const { onProgress } = params;
+      if (onProgress !== undefined) {
+        const progress: WaitProgress = { requestId: requestId.trim(), polls, waited: monotonic() - started };
+        await untilAborted(() => onProgress(progress), options?.signal);
       }
       const remaining = deadline - monotonic();
       if (remaining <= 0) {
@@ -108,7 +137,7 @@ export class DataRequests {
           "TimeoutError",
         );
       }
-      await sleep(Math.min(pollInterval, remaining));
+      await sleep(Math.min(pollInterval, remaining), options?.signal);
     }
   }
 
@@ -116,10 +145,10 @@ export class DataRequests {
    * Save one file of a Bulk Collect request, to a path or into a WritableStream.
    *
    * The file is saved as the API sends it: gzip-compressed JSON. Given a path, the file is written to a `.part` file of
-   * its own next to it first and renamed once all of it has arrived, so a failed download leaves no partial file behind
-   * unless the `.part` file cannot be removed, a file already at the path is replaced, and two downloads to the same
-   * path do not mix. Given a WritableStream, such as `Writable.toWeb(createWriteStream(path))` from `node:stream` and
-   * `node:fs`, the content is written into it as it arrives and the stream stays open for you to close; a failed
+   * its own next to it first and renamed once all of it has arrived, so a failed download leaves no partial file
+   * behind, unless the `.part` file cannot be removed. A file already at the path is replaced, and two downloads to the
+   * same path do not mix. Given a WritableStream, such as `Writable.toWeb(createWriteStream(path))` from `node:stream`
+   * and `node:fs`, the content is written into it as it arrives and the stream stays open for you to close; a failed
    * download leaves in it what had arrived. Each file can be downloaded as often as needed within 30 days of the
    * request.
    *
@@ -153,6 +182,182 @@ export class DataRequests {
       throw new RangeError(DESTINATION_IS_FOLDER);
     }
     await saveFile(target, (partFile) => this.#download(path, partFile, options));
+  }
+}
+
+function checkedWait(params: WaitForFilesParams): { readonly pollInterval: number; readonly maxWait: number } {
+  const pollInterval = params.pollInterval ?? DEFAULT_POLL_INTERVAL;
+  const maxWait = params.maxWait ?? DEFAULT_MAX_WAIT;
+  if (!(pollInterval > 0 && pollInterval <= MAX_TIMEOUT)) {
+    throw new RangeError(INVALID_POLL_INTERVAL);
+  }
+  if (!(maxWait > 0)) {
+    throw new RangeError(INVALID_MAX_WAIT);
+  }
+  return { pollInterval, maxWait };
+}
+
+export function bulkIdBatches(ids: Iterable<number | string>): number[][] {
+  const unique = [...new Set(bulkIds(ids))];
+  const batches: number[][] = [];
+  for (let start = 0; start < unique.length; start += BULK_IDS_PER_REQUEST) {
+    batches.push(unique.slice(start, start + BULK_IDS_PER_REQUEST));
+  }
+  return batches;
+}
+
+export async function* bulkRecords<T>(
+  dataRequests: DataRequests,
+  starts: readonly (() => Promise<ApiResponse<DataRequestCreated>>)[],
+  wait: WaitForFilesParams,
+  options: RequestOptions | undefined,
+): AsyncGenerator<T, void, undefined> {
+  checkedWait(wait);
+  const { onProgress } = wait;
+  const reporting: WaitForFilesParams =
+    onProgress === undefined
+      ? wait
+      : {
+          ...wait,
+          onProgress: async (progress) => {
+            try {
+              await onProgress(progress);
+            } catch (error) {
+              throw isCancel(error, options?.signal) ? error : startedRequestError(error, progress.requestId);
+            }
+          },
+        };
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const folder = await mkdtemp(join(tmpdir(), "coresignal-"));
+  let nothingMatched: NotFoundError | undefined;
+  let anythingMatched = false;
+  try {
+    let fileNumber = 0;
+    for (const start of starts) {
+      const requestId = startedRequestId((await start()).data);
+      try {
+        let fileNames: string[];
+        try {
+          fileNames = await dataRequests.waitForFiles(requestId, reporting, options);
+        } catch (error) {
+          if (error instanceof NotFoundError && !isCancel(error, options?.signal)) {
+            nothingMatched = error;
+            continue;
+          }
+          throw error;
+        }
+        anythingMatched = true;
+        for (const fileName of fileNames) {
+          fileNumber += 1;
+          const path = join(folder, `${fileNumber}.json.gz`);
+          try {
+            await dataRequests.download(requestId, fileName, path, options);
+            yield* fileRecords<T>(path);
+          } finally {
+            await rm(path, { force: true }).catch(() => undefined);
+          }
+        }
+      } catch (error) {
+        throw isCancel(error, options?.signal) ? error : withRequestId(error, requestId);
+      }
+    }
+  } finally {
+    await rm(folder, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+  }
+  if (nothingMatched !== undefined && !anythingMatched) {
+    throw noRecords(nothingMatched);
+  }
+}
+
+export function noRecords(error: NotFoundError): NoRecordsError {
+  const found = Object.assign(new NoRecordsError(error.message, error), error);
+  Object.defineProperty(found, "cause", { value: error, writable: true, configurable: true });
+  return found;
+}
+
+function withRequestId(error: unknown, requestId: string): unknown {
+  if (error instanceof CoresignalError) {
+    error.requestId = requestId;
+    return error;
+  }
+  if (error instanceof DOMException && error.name === "TimeoutError") {
+    return error;
+  }
+  return startedRequestError(error, requestId);
+}
+
+function startedRequestError(error: unknown, requestId: string): CoresignalError {
+  const reason = error instanceof Error ? error.message : String(error);
+  const wrapped = new CoresignalError(STARTED_REQUEST.replace("{requestId}", requestId) + reason, { cause: error });
+  wrapped.requestId = requestId;
+  return wrapped;
+}
+
+async function untilAborted(work: () => unknown, signal: AbortSignal | undefined): Promise<void> {
+  const running = Promise.resolve(work());
+  if (signal === undefined) {
+    await running;
+    return;
+  }
+  running.catch(() => undefined);
+  signal.throwIfAborted();
+  let stop = (): void => undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    stop = (): void => {
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", stop, { once: true });
+  });
+  try {
+    await Promise.race([running, aborted]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+function startedRequestId(data: unknown): string {
+  if (isObject(data)) {
+    const { request_id: requestId } = data;
+    if (typeof requestId === "string") {
+      return requestId;
+    }
+  }
+  throw new CoresignalError(NO_REQUEST_ID);
+}
+
+async function* fileRecords<T>(path: string): AsyncGenerator<T, void, undefined> {
+  const { createReadStream } = await import("node:fs");
+  const { createGunzip } = await import("node:zlib");
+  const { finished } = await import("node:stream/promises");
+  const file = createReadStream(path);
+  const unpacked = createGunzip();
+  file.on("error", (error) => unpacked.destroy(error));
+  file.pipe(unpacked);
+  const decoder = new TextDecoder();
+  let rest = new Uint8Array(0);
+  try {
+    for await (const chunk of unpacked) {
+      const data = Buffer.concat([rest, chunk]);
+      let lineStart = 0;
+      for (let lineEnd = data.indexOf(NEWLINE); lineEnd !== -1; lineEnd = data.indexOf(NEWLINE, lineStart)) {
+        const line = decoder.decode(data.subarray(lineStart, lineEnd));
+        lineStart = lineEnd + 1;
+        if (line.trim()) {
+          yield JSON.parse(line);
+        }
+      }
+      rest = data.subarray(lineStart);
+    }
+    const last = decoder.decode(rest);
+    if (last.trim()) {
+      yield JSON.parse(last);
+    }
+  } finally {
+    unpacked.destroy();
+    file.destroy();
+    await finished(file).catch(() => undefined);
   }
 }
 

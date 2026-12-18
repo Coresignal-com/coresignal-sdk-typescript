@@ -586,6 +586,8 @@ export interface MultiSourceCompanyFilters {
   last_updated_at_lte?: string | null;
   /** External source identifier. Matched as text, so a value contained in a longer id also matches. */
   source_id?: string | string[] | null;
+  /** 1 returns only deleted companies, 0 only companies that are not deleted. Leave it out to get both. */
+  is_deleted?: number | null;
   /** Company name. Searches the name, its aliases and the legal name. */
   exclude_name?: string | string[] | null;
   /** Company name, matched whole and case sensitive. */
@@ -645,6 +647,7 @@ export interface MultiSourceCompanyResponseModel {
   expired_domain?: boolean | null;
   is_deleted?: number | null;
   quality?: number | null;
+  processed_at?: string | null;
   facebook_url?: string[] | null;
   twitter_url?: string[] | null;
   crunchbase_url?: string | null;

@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, test } from "vitest";
 import {
   type APIStatusError,
+  CreditLimitError,
   type EmployeeEnrichParams,
   type EmployeeMultiSource,
   NotFoundError,
@@ -525,6 +526,19 @@ describe("collectMany", () => {
       `${BASE}/collect/jane-doe?fields=id&bundle=core_employee_data`,
     ]);
   });
+
+  test("maxCredits stops the run before a collect that would go over it", async () => {
+    const requests = stubAnswers(Response.json({ id: 67890 }, { headers: { "x-credits-charged": "2" } }));
+
+    const result = await client().employeeMultiSource.collectMany([67890, 67891], {
+      fields: ["id"],
+      maxCredits: 3,
+    });
+
+    expect(requests.map((request) => request.url)).toStrictEqual([`${BASE}/collect/67890?fields=id`]);
+    expect(result.notCollected).toStrictEqual([67891]);
+    expect(result.stoppedBy).toBeInstanceOf(CreditLimitError);
+  });
 });
 
 describe("searchAndCollect", () => {
@@ -544,6 +558,18 @@ describe("searchAndCollect", () => {
     ]);
     expect(await requests[0]?.json()).toStrictEqual({ query: { match_all: {} }, sort: ["id"] });
   });
+
+  test("maxCredits stops the run before a collect that would go over it, with its ID pending", async () => {
+    stubAnswers(Response.json([67890, 67891]), Response.json({ id: 67890 }, { headers: { "x-credits-charged": "2" } }));
+
+    const result = await client().employeeMultiSource.searchAndCollect(
+      { match_all: {} },
+      { sort: "id", maxRecords: 2, maxCredits: 3, requestsPerSecond: 1000 },
+    );
+
+    expect(result.stoppedBy).toBeInstanceOf(CreditLimitError);
+    expect(result.resume?.pending).toStrictEqual([67891]);
+  });
 });
 
 describe("searchFilterAndCollect", () => {
@@ -561,6 +587,18 @@ describe("searchFilterAndCollect", () => {
       `${BASE}/collect/7`,
     ]);
     expect(await requests[0]?.json()).toStrictEqual({ location_country: "Lithuania" });
+  });
+
+  test("maxCredits stops the run before a collect that would go over it, with its ID pending", async () => {
+    stubAnswers(Response.json([67890, 67891]), Response.json({ id: 67890 }, { headers: { "x-credits-charged": "2" } }));
+
+    const result = await client().employeeMultiSource.searchFilterAndCollect(
+      { location_country: "Lithuania" },
+      { sort: "id", maxRecords: 2, maxCredits: 3, requestsPerSecond: 1000 },
+    );
+
+    expect(result.stoppedBy).toBeInstanceOf(CreditLimitError);
+    expect(result.resume?.pending).toStrictEqual([67891]);
   });
 });
 

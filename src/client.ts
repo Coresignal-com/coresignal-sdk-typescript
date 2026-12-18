@@ -1,5 +1,6 @@
 import { AgenticSearch } from "./agentic-search";
 import { CompanyMultiSource } from "./company-multi-source";
+import { CompanyPost } from "./company-post";
 import {
   backoffDelay,
   buildError,
@@ -22,11 +23,12 @@ import {
 } from "./core";
 import { DataRequests } from "./data-requests";
 import { EmployeeMultiSource } from "./employee-multi-source";
+import { EmployeePost } from "./employee-post";
 import { TransportError } from "./errors";
 import { JobMultiSource } from "./job-multi-source";
 import type { Destination, DownloadFile, RequestOptions, SendInit, SendRequest } from "./request";
 import type { ApiResponse } from "./response";
-import { sleep } from "./timing";
+import { monotonic, sleep } from "./timing";
 
 /** Settings of a {@link Coresignal} client. */
 export interface ClientOptions {
@@ -55,7 +57,55 @@ export interface ClientOptions {
    * to turn retries off.
    */
   readonly maxRetries?: number | undefined;
+  /**
+   * Where the client writes one line for each attempt at a request, such as `console`. Without it, nothing is written.
+   * An error the logger throws, or a promise it returns that rejects, is ignored, so logging never stops a request.
+   */
+  readonly logger?: Logger | undefined;
+  /**
+   * The `fetch` function that sends the requests, for example one that goes through a proxy. Only this client uses
+   * it. The client still sends its own URL, API key, identifying headers and timeout with every request, and asks
+   * `fetch` not to follow redirects, so the API key never goes to another host. The function must pass on everything
+   * in `init`, adding its own settings to it if it needs any: the timeout, the call's `signal` and the redirect setting
+   * reach the request only through `init`. It must return a standard `Response` whose `body` is a web
+   * `ReadableStream`, as the global `fetch` does. Defaults to the global `fetch`.
+   */
+  readonly fetch?: typeof fetch | undefined;
 }
+
+/** The parts of a line the client writes to its {@link Logger}. A part that does not apply is `null`. */
+export interface LogFields {
+  /** The HTTP method. */
+  readonly method: string;
+  /** The URL path, without the query string. A collect by profile URL or shorthand name shows `<profile>` instead. */
+  readonly path: string;
+  /** The attempt number, from 1. */
+  readonly attempt: number;
+  /** The status of the response, or `null` when the attempt got no response. */
+  readonly statusCode: number | null;
+  /** Milliseconds the attempt took. */
+  readonly duration: number;
+  /** Milliseconds the client waits before the next attempt, or `null` when no attempt follows. */
+  readonly retryIn: number | null;
+  /** The text of a failure that got no response. */
+  readonly error: string | null;
+  /**
+   * The ID of this attempt's request, from its response's `x-correlation-id` header, or `null` when the response has
+   * none or the attempt got no response. Include it when you contact support about this call.
+   */
+  readonly correlationId: string | null;
+}
+
+/**
+ * Receives one line for each attempt at a request, as `console` does. The line never holds the API key, the query
+ * string or a request or response body.
+ */
+export interface Logger {
+  /** Called once for each attempt, with a readable line and its parts. */
+  debug(message: string, fields: LogFields): void;
+}
+
+const COLLECTED_PROFILE = /(\/collect\/)(?![0-9]+$).+$/;
 
 interface Attempt {
   readonly method: string;
@@ -63,6 +113,8 @@ interface Attempt {
   readonly headers: Readonly<Record<string, string>>;
   readonly body: string | null;
   readonly timeout: number;
+  readonly fetch: typeof fetch | undefined;
+  readonly signal: AbortSignal | undefined;
 }
 
 interface Reply {
@@ -70,6 +122,46 @@ interface Reply {
   readonly reason: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly body: Uint8Array;
+}
+
+function logAttempt(
+  logger: Logger | undefined,
+  attempt: Attempt,
+  attempts: number,
+  started: number,
+  outcome: Reply | string,
+  retryIn: number | null,
+): void {
+  if (logger === undefined) {
+    return;
+  }
+  const duration = monotonic() - started;
+  const pathname = new URL(attempt.url).pathname.replace(COLLECTED_PROFILE, "$1<profile>");
+  const reply = typeof outcome === "string" ? undefined : outcome;
+  const error = typeof outcome === "string" ? outcome : null;
+  const correlationId = reply?.headers["x-correlation-id"] ?? null;
+  const named = correlationId === null ? "" : `, correlation ID ${correlationId}`;
+  const wait = retryIn === null ? "" : `, retrying in ${Math.round(retryIn)} ms`;
+  const result = reply === undefined ? error : reply.statusCode;
+  const took = `${result} in ${Math.round(duration)} ms`;
+  const message = `${attempt.method} ${pathname}: ${took}, attempt ${attempts}${named}${wait}`;
+  try {
+    const returned: unknown = logger.debug(message, {
+      method: attempt.method,
+      path: pathname,
+      attempt: attempts,
+      statusCode: reply?.statusCode ?? null,
+      duration,
+      retryIn,
+      error,
+      correlationId,
+    });
+    if (typeof (returned as PromiseLike<unknown> | undefined)?.then === "function") {
+      Promise.resolve(returned).catch(() => undefined);
+    }
+  } catch {
+    return;
+  }
 }
 
 function isSuccess(statusCode: number): boolean {
@@ -88,6 +180,7 @@ function concatenate(chunks: readonly Uint8Array[]): Uint8Array {
 
 class DestinationFailure {
   readonly cause: unknown;
+  reply: Reply | undefined;
 
   constructor(cause: unknown) {
     this.cause = cause;
@@ -116,8 +209,13 @@ async function send(attempt: Attempt, destination: Destination | undefined): Pro
     controller.abort(new DOMException(`No answer from the API for ${attempt.timeout} ms.`, "TimeoutError"));
   };
   let timer = setTimeout(abort, attempt.timeout);
+  const fetcher = attempt.fetch ?? fetch;
+  const cancel = (): void => {
+    controller.abort(attempt.signal?.reason);
+  };
+  attempt.signal?.addEventListener("abort", cancel, { once: true });
   try {
-    const response = await fetch(attempt.url, {
+    const response = await fetcher(attempt.url, {
       method: attempt.method,
       headers: attempt.headers,
       body: attempt.body,
@@ -149,6 +247,14 @@ async function send(attempt: Attempt, destination: Destination | undefined): Pro
       }
     } catch (error) {
       await reader?.cancel().catch(() => undefined);
+      if (error instanceof DestinationFailure) {
+        error.reply = {
+          statusCode: response.status,
+          reason: response.statusText,
+          headers: lowercaseHeaders(response.headers),
+          body: new Uint8Array(),
+        };
+      }
       throw error;
     } finally {
       writer?.releaseLock();
@@ -161,6 +267,7 @@ async function send(attempt: Attempt, destination: Destination | undefined): Pro
     };
   } finally {
     clearTimeout(timer);
+    attempt.signal?.removeEventListener("abort", cancel);
   }
 }
 
@@ -188,6 +295,10 @@ export class Coresignal {
   readonly employeeMultiSource: EmployeeMultiSource;
   /** Multi-source job data: collect and search. */
   readonly jobMultiSource: JobMultiSource;
+  /** Company posts: collect and search. */
+  readonly companyPost: CompanyPost;
+  /** Employee posts: collect and search. */
+  readonly employeePost: EmployeePost;
   /** Bulk Collect requests: check whether their files are ready, wait for them and download them. */
   readonly dataRequests: DataRequests;
   /** Agentic Search: a query from a prompt, and how many records it matches. */
@@ -196,6 +307,8 @@ export class Coresignal {
   readonly #headers: Readonly<Record<string, string>>;
   readonly #timeout: number;
   readonly #maxRetries: number;
+  readonly #logger: Logger | undefined;
+  readonly #fetch: typeof fetch | undefined;
 
   /**
    * Create a client.
@@ -212,13 +325,17 @@ export class Coresignal {
     this.#timeout = checkedTimeout(options.timeout ?? DEFAULT_TIMEOUT);
     this.#baseUrl = checkedBaseUrl(options.baseUrl ?? DEFAULT_BASE_URL);
     this.#headers = requestHeaders(apiKey);
+    this.#logger = options.logger;
+    this.#fetch = options.fetch;
     const send: SendRequest = (method, path, init) => this.#request(method, path, init);
     const download: DownloadFile = (path, destination, requestOptions) =>
       this.#download(path, destination, requestOptions);
-    this.companyMultiSource = new CompanyMultiSource(send);
-    this.employeeMultiSource = new EmployeeMultiSource(send);
-    this.jobMultiSource = new JobMultiSource(send);
     this.dataRequests = new DataRequests(send, download);
+    this.companyMultiSource = new CompanyMultiSource(send, this.dataRequests);
+    this.employeeMultiSource = new EmployeeMultiSource(send, this.dataRequests);
+    this.jobMultiSource = new JobMultiSource(send, this.dataRequests);
+    this.companyPost = new CompanyPost(send);
+    this.employeePost = new EmployeePost(send);
     this.agenticSearch = new AgenticSearch(send, {
       company: this.companyMultiSource,
       employee: this.employeeMultiSource,
@@ -228,7 +345,7 @@ export class Coresignal {
 
   async #request<T>(method: string, path: string, init: SendInit = {}): Promise<ApiResponse<T>> {
     const { reply, attempts } = await this.#exchange(method, path, init, undefined);
-    return buildResponse<T>(reply.statusCode, reply.headers, reply.body, attempts);
+    return buildResponse<T>(reply.statusCode, reply.headers, reply.body, attempts, init.exactId === true);
   }
 
   async #download(path: string, destination: Destination, options?: RequestOptions): Promise<void> {
@@ -251,35 +368,52 @@ export class Coresignal {
       headers: hasBody ? { ...this.#headers, "Content-Type": "application/json" } : this.#headers,
       body: hasBody ? jsonBody(init.body) : null,
       timeout,
+      fetch: this.#fetch,
+      signal: init.options?.signal,
     };
+    const signal = attempt.signal;
+    const logger = this.#logger;
     let attempts = 0;
     for (;;) {
+      signal?.throwIfAborted();
       attempts += 1;
+      const started = logger === undefined ? 0 : monotonic();
       let reply: Reply;
       try {
         reply = await send(attempt, destination);
       } catch (error) {
+        if (signal?.aborted === true) {
+          logAttempt(logger, attempt, attempts, started, transportMessage(signal.reason), null);
+          throw signal.reason;
+        }
         if (error instanceof DestinationFailure) {
+          if (error.reply !== undefined) {
+            logAttempt(logger, attempt, attempts, started, error.reply, null);
+          }
           throw error.cause;
         }
+        const message = transportMessage(error);
         if (isRetryableTransportError(error) && attempts <= maxRetries) {
-          await sleep(backoffDelay(attempts));
+          const delay = backoffDelay(attempts);
+          logAttempt(logger, attempt, attempts, started, message, delay);
+          await sleep(delay, signal);
           continue;
         }
-        throw new TransportError(transportMessage(error), { attempts, cause: error });
+        logAttempt(logger, attempt, attempts, started, message, null);
+        throw new TransportError(message, { attempts, cause: error });
       }
       if (isSuccess(reply.statusCode)) {
+        logAttempt(logger, attempt, attempts, started, reply, null);
         return { reply, attempts };
       }
       const now = Date.now();
-      if (attempts <= maxRetries) {
-        const delay = retryDelay(reply.statusCode, reply.headers, attempts, now);
-        if (delay !== null) {
-          await sleep(delay);
-          continue;
-        }
+      const delay = attempts <= maxRetries ? retryDelay(reply.statusCode, reply.headers, attempts, now) : null;
+      logAttempt(logger, attempt, attempts, started, reply, delay);
+      if (delay !== null) {
+        await sleep(delay, signal);
+        continue;
       }
-      throw buildError(reply.statusCode, reply.reason, reply.headers, reply.body, attempts, now);
+      throw buildError(reply.statusCode, reply.reason, reply.headers, reply.body, attempts, now, path);
     }
   }
 }

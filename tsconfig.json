@@ -20,7 +20,11 @@
     "erasableSyntaxOnly": true,
     "declaration": true,
     "noEmit": true,
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "paths": {
+      "coresignal": ["./src/index.ts"],
+      "coresignal/types/*": ["./src/types/*.ts"]
+    }
   },
-  "include": ["src", "tests", "conformance", "tools", "tsdown.config.ts", "vitest.config.ts"]
+  "include": ["src", "tests", "examples", "conformance", "tools", "tsdown.config.ts", "vitest.config.ts"]
 }

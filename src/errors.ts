@@ -10,6 +10,8 @@ export interface APIStatusErrorDetails {
   readonly attempts: number;
   /** Milliseconds the API asked to wait before trying again, from its `Retry-After` header, or `null`. */
   readonly retryAfter: number | null;
+  /** What to do next, for a 401, 402, 403 or 429, or `null`. Leave it out for no hint. */
+  readonly hint?: string | null;
 }
 
 /** What a {@link TransportError} carries besides its message. */
@@ -18,6 +20,14 @@ export interface TransportErrorOptions {
   readonly attempts: number;
   /** The error that stopped the request. */
   readonly cause?: unknown;
+}
+
+/** The numbers a `CreditLimitError` carries. */
+export interface CreditLimitErrorOptions {
+  /** The `maxCredits` the run was given. */
+  readonly maxCredits: number;
+  /** The credits the run was charged. */
+  readonly creditsCharged: number;
 }
 
 /**
@@ -31,6 +41,13 @@ export class CoresignalError extends Error {
   static {
     CoresignalError.prototype.name = "CoresignalError";
   }
+
+  /**
+   * The ID of the Bulk Collect request the error came from, when a function that starts requests, such as
+   * `companyMultiSource.iterBulkCollectIds`, had already started it. `client.dataRequests` can still wait for that
+   * request and download its files. A `NoRecordsError` has none, since that request has no files.
+   */
+  declare requestId?: string;
 }
 
 /**
@@ -57,12 +74,23 @@ export class APIStatusError extends CoresignalError {
    * say. The API sends it with 429 responses and sometimes with 503.
    */
   readonly retryAfter: number | null;
+  /**
+   * What to do next, for a 401, 402, 403 or 429, such as checking the API key or getting more credits, or `null` for
+   * any other status. It is a field of its own, so `message` stays the server's. Node prints it with the error's other
+   * fields.
+   */
+  readonly hint: string | null;
+  /**
+   * The ID of the request, from the response's `x-correlation-id` header, or `null` when the response has none.
+   * Include it when you contact support about this call.
+   */
+  readonly correlationId: string | null;
 
   /**
    * Create the error from the facts of the failed response.
    *
    * @param message - The server's own error message, unchanged.
-   * @param details - The status, body, headers, attempts and wait of the failed response.
+   * @param details - The status, body, headers, attempts, wait and hint of the failed response.
    */
   constructor(message: string, details: APIStatusErrorDetails) {
     super(message);
@@ -71,6 +99,8 @@ export class APIStatusError extends CoresignalError {
     this.headers = details.headers;
     this.attempts = details.attempts;
     this.retryAfter = details.retryAfter;
+    this.hint = details.hint ?? null;
+    this.correlationId = details.headers["x-correlation-id"] ?? null;
   }
 }
 
@@ -103,6 +133,20 @@ export class PaymentRequiredError extends APIStatusError {
 export class NotFoundError extends APIStatusError {
   static {
     NotFoundError.prototype.name = "NotFoundError";
+  }
+}
+
+/**
+ * A Bulk Collect matched no records (404), so there is nothing to deliver.
+ *
+ * `iterBulkCollectIds` and `iterBulkCollectEsDsl` throw it when their request, or every one of their requests, matched
+ * no records. It is a `NotFoundError`, so code that catches that catches it too. Any other 404, such as a file that
+ * cannot be downloaded, throws a plain `NotFoundError`. `client.dataRequests` throws a plain `NotFoundError` for a
+ * request that matched no records too, since the API answers the same 404 once 30 days have passed since a request.
+ */
+export class NoRecordsError extends NotFoundError {
+  static {
+    NoRecordsError.prototype.name = "NoRecordsError";
   }
 }
 
@@ -153,5 +197,37 @@ export class TransportError extends CoresignalError {
   constructor(message: string, options: TransportErrorOptions) {
     super(message, { cause: options.cause });
     this.attempts = options.attempts;
+  }
+}
+
+/**
+ * A run stopped because its next collect would have taken the credits it was charged over `maxCredits`.
+ *
+ * `collectMany`, `searchAndCollect` and `searchFilterAndCollect` do not throw it: they return it as `stoppedBy`. The
+ * run stops before its next request, a search page or a collect, and does not send it. `searchAndCollect` carries on
+ * from there with `resume`, and `collectMany` lists the IDs it did not try in `notCollected`.
+ */
+export class CreditLimitError extends CoresignalError {
+  static {
+    CreditLimitError.prototype.name = "CreditLimitError";
+  }
+
+  /** The `maxCredits` the run was given. */
+  readonly maxCredits: number;
+  /** The credits the run was charged, added up from the `x-credits-charged` header of its collects. */
+  readonly creditsCharged: number;
+
+  /**
+   * Create the error.
+   *
+   * @param options - The `maxCredits` the run was given and the credits it was charged.
+   */
+  constructor(options: CreditLimitErrorOptions) {
+    super(
+      `The run stopped at maxCredits=${options.maxCredits}: it was charged ${options.creditsCharged} credits, ` +
+        "and the next collect would go over the limit.",
+    );
+    this.maxCredits = options.maxCredits;
+    this.creditsCharged = options.creditsCharged;
   }
 }

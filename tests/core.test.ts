@@ -25,6 +25,7 @@ import {
   INVALID_TIMEOUT,
   intHeader,
   isRetryableTransportError,
+  jitterSource,
   jsonBody,
   lowercaseHeaders,
   MAX_TIMEOUT,
@@ -41,6 +42,7 @@ import {
   serverMessage,
   transportMessage,
   userAgent,
+  WRAPPED_QUERY,
 } from "../src/core";
 import {
   APIStatusError,
@@ -52,10 +54,12 @@ import {
   RequestValidationError,
   ServerError,
 } from "../src/errors";
+import type { ApiResponse } from "../src/response";
 import { VERSION } from "../src/version";
 
 const encoder = new TextEncoder();
 const NOW = Date.parse("Wed, 21 Oct 2026 07:28:00 GMT");
+const COLLECT_PATH = "/cdapi/v2/company_multi_source/collect/1";
 
 function bytes(text: string): Uint8Array {
   return encoder.encode(text);
@@ -220,6 +224,10 @@ describe("request building", () => {
     expect(sent).not.toBe(query);
   });
 
+  test("a search body refuses a query wrapped in a query key", () => {
+    expect(() => esDslBody({ query: { match_all: {} } }, undefined)).toThrow(new RangeError(WRAPPED_QUERY));
+  });
+
   test.each([
     ["_score", ["_score"]],
     [
@@ -334,6 +342,34 @@ describe("response parsing", () => {
   });
 
   test.each([
+    ['{"id": 7535541960690840123, "count": 2}', { id: "7535541960690840123", count: 2 }],
+    ['{"name": "Acme", "id": 1.50}', { name: "Acme", id: "1.50" }],
+    ['{"id": 1, "part": {"id": 2}, "parts": [{"id": 3}]}', { id: "1", part: { id: 2 }, parts: [{ id: 3 }] }],
+    ['{"id": "7535541960690840123"}', { id: "7535541960690840123" }],
+    ['{"id": null}', { id: null }],
+    ['{"count": 2}', { count: 2 }],
+    ['[{"id": 1}]', [{ id: 1 }]],
+    ["7535541960690840123", Number("7535541960690840123")],
+    ["", null],
+    ["not json", "not json"],
+  ])("with the exact ID, the body %j is read as %j", (body, expected) => {
+    expect(parseBody(bytes(body), true)).toStrictEqual(expected);
+  });
+
+  test("without the exact ID, a long ID is read as JSON.parse reads it", () => {
+    const body = '{"id": 7535541960690840123}';
+
+    expect(parseBody(bytes(body))).toStrictEqual(JSON.parse(body));
+    expect(buildResponse(200, {}, bytes(body), 1).data).toStrictEqual(JSON.parse(body));
+  });
+
+  test("a response asked for with the exact ID reads it as text", () => {
+    expect(buildResponse(200, {}, bytes('{"id": 7535541960690840123}'), 1, true).data).toStrictEqual({
+      id: "7535541960690840123",
+    });
+  });
+
+  test.each([
     ["12", 12],
     [" 7 ", 7],
     ["+5", 5],
@@ -382,6 +418,7 @@ describe("response parsing", () => {
       "x-total-pages": "12",
       "x-next-page-after": "cursor-2",
       "x-snapshot-token": "snapshot-1",
+      "x-correlation-id": "correlation-1",
       "x-other": "kept",
     };
 
@@ -396,6 +433,7 @@ describe("response parsing", () => {
       totalPages: 12,
       nextPageAfter: "cursor-2",
       snapshotToken: "snapshot-1",
+      correlationId: "correlation-1",
     });
   });
 
@@ -411,7 +449,25 @@ describe("response parsing", () => {
       totalPages: null,
       nextPageAfter: null,
       snapshotToken: null,
+      correlationId: null,
     });
+  });
+
+  test("a response built without correlationId, such as a stub written before it, still type-checks", () => {
+    const stub: ApiResponse<number[]> = {
+      data: [],
+      statusCode: 200,
+      headers: {},
+      attempts: 1,
+      creditsRemaining: null,
+      creditsCharged: null,
+      totalResults: null,
+      totalPages: null,
+      nextPageAfter: null,
+      snapshotToken: null,
+    };
+
+    expect(stub.correlationId).toBeUndefined();
   });
 });
 
@@ -488,6 +544,31 @@ describe("retry decisions", () => {
 
   test.each([9, 20, 1000])("the backoff after %i attempts stays at a minute", (attempts) => {
     expect(backoffDelay(attempts)).toBe(60_000);
+  });
+
+  test.each([
+    [1, 250],
+    [2, 500],
+    [12, 30_000],
+  ])("the backoff after %i attempts can be as short as %i milliseconds", (attempts, lowest) => {
+    jitterSource.random = () => 0;
+
+    expect(backoffDelay(attempts)).toBe(lowest);
+  });
+
+  test("the backoff waits are random, from half to all of the delay", () => {
+    jitterSource.random = Math.random;
+
+    const waits = new Set(Array.from({ length: 200 }, () => backoffDelay(2)));
+
+    expect([...waits].every((wait) => wait >= 500 && wait <= 1000)).toBe(true);
+    expect(waits.size).toBeGreaterThan(1);
+  });
+
+  test("a Retry-After is waited exactly", () => {
+    jitterSource.random = () => 0;
+
+    expect(retryDelay(429, { "retry-after": "2" }, 1, NOW)).toBe(2000);
   });
 
   test.each([429, 503])("a %i without Retry-After is retried after the backoff", (statusCode) => {
@@ -632,12 +713,24 @@ describe("error responses", () => {
     [409, APIStatusError],
     [418, APIStatusError],
   ])("a %i gives exactly its class", (statusCode, errorClass) => {
-    expect(buildError(statusCode, "Reason", {}, bytes(""), 1, NOW).constructor).toBe(errorClass);
+    expect(buildError(statusCode, "Reason", {}, bytes(""), 1, NOW, COLLECT_PATH).constructor).toBe(errorClass);
   });
 
   test("the error keeps every fact of the response", () => {
-    const headers = { "content-type": "application/json", "x-credits-remaining": "0" };
-    const error = buildError(402, "Payment Required", headers, bytes('{"detail": "Not enough credits"}'), 1, NOW);
+    const headers = {
+      "content-type": "application/json",
+      "x-credits-remaining": "0",
+      "x-correlation-id": "correlation-1",
+    };
+    const error = buildError(
+      402,
+      "Payment Required",
+      headers,
+      bytes('{"detail": "Not enough credits"}'),
+      1,
+      NOW,
+      COLLECT_PATH,
+    );
 
     expect(error.message).toBe("Not enough credits");
     expect(error.statusCode).toBe(402);
@@ -645,11 +738,63 @@ describe("error responses", () => {
     expect(error.headers).toStrictEqual(headers);
     expect(error.attempts).toBe(1);
     expect(error.retryAfter).toBeNull();
+    expect(error.correlationId).toBe("correlation-1");
+  });
+
+  test("an error without a correlation ID header has none", () => {
+    expect(
+      buildError(401, "Unauthorized", {}, bytes('{"message": "Unauthorized"}'), 1, NOW, COLLECT_PATH).correlationId,
+    ).toBeNull();
   });
 
   test("the error says how long the API asked to wait, in milliseconds", () => {
-    expect(buildError(429, "Too Many Requests", { "retry-after": "61" }, bytes(""), 3, NOW).retryAfter).toBe(61_000);
-    expect(buildError(500, "Internal Server Error", { "retry-after": "5" }, bytes(""), 1, NOW).retryAfter).toBe(5000);
+    expect(
+      buildError(429, "Too Many Requests", { "retry-after": "61" }, bytes(""), 3, NOW, COLLECT_PATH).retryAfter,
+    ).toBe(61_000);
+    expect(
+      buildError(500, "Internal Server Error", { "retry-after": "5" }, bytes(""), 1, NOW, COLLECT_PATH).retryAfter,
+    ).toBe(5000);
+  });
+
+  test.each([
+    [401, "Check that the API key passed to the client, or in CORESIGNAL_API_KEY, is valid."],
+    [
+      402,
+      "Discuss your credit needs with your account manager or explore available plans in the self-service platform.",
+    ],
+    [403, "This API key cannot use this service. Check that you use the right team's API key."],
+    [404, null],
+    [500, null],
+  ])("a %i carries the hint %o", (statusCode, hint) => {
+    expect(buildError(statusCode, "Reason", {}, bytes(""), 1, NOW, COLLECT_PATH).hint).toBe(hint);
+  });
+
+  test.each([
+    ["1.5", "Wait 2 seconds and retry."],
+    ["0.2", "Wait 1 second and retry."],
+    ["0", "Wait and retry later."],
+    [undefined, "Wait and retry later."],
+  ])("a 429 with Retry-After %o hints: %s", (retryAfter, wait) => {
+    const headers: Record<string, string> = retryAfter === undefined ? {} : { "retry-after": retryAfter };
+
+    expect(buildError(429, "Too Many Requests", headers, bytes(""), 1, NOW, COLLECT_PATH).hint).toBe(
+      `The API limits requests per second per API key. ${wait}`,
+    );
+  });
+
+  test.each([
+    "/cdapi/v2/data_requests/company_multi_source/es_dsl",
+    "/cdapi/v2/data_requests/433869ec-0a98-4dcd-9b13-db4df58260f5/files",
+  ])("a Bulk Collect 402 at %s hints to collect fewer records", (path) => {
+    expect(buildError(402, "Payment Required", {}, bytes(""), 1, NOW, path).hint).toBe(
+      "Collect fewer records, with limit or fewer IDs, or discuss your credit needs with your account manager or explore available plans in the self-service platform.",
+    );
+  });
+
+  test("an Agentic Search 402 hints to add credits", () => {
+    expect(buildError(402, "Payment Required", {}, bytes(""), 1, NOW, "/asapi/v1/fast").hint).toBe(
+      "Add more credits to continue.",
+    );
   });
 });
 

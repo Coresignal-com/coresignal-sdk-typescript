@@ -183,6 +183,34 @@ describe("getQueryByNlQuery", () => {
     expect(await sentBody(requests[1])).toStrictEqual({ query: QUERY, sort: [sort] });
   });
 
+  test("a generated query the SDK refuses to search comes back with the refusal as the search error", async () => {
+    const wrapped = { query: { match_all: {} } };
+    const requests = stubAnswers(json({ entity: "company", query: { query: wrapped, sort: ["_score"] } }));
+
+    const result = await client().agenticSearch.getQueryByNlQuery(PROMPT, { entity: "company" });
+
+    expect(result.query).toStrictEqual(wrapped);
+    expect(result.totalResults).toBeNull();
+    expect(result.searchError?.constructor).toBe(CoresignalError);
+    expect(result.searchError?.message).toMatch(/top-level "query" key/);
+    expect(result.searchError?.cause).toBeInstanceOf(RangeError);
+    expect(requests).toHaveLength(1);
+  });
+
+  test("a generated query over the length limit comes back with the refusal as the search error", async () => {
+    const longQuery = { terms: { id: Array.from({ length: 2_000 }, (_, index) => 1_000_000 + index) } };
+    const requests = stubAnswers(json({ entity: "company", query: { query: longQuery, sort: ["_score"] } }));
+
+    const result = await client().agenticSearch.getQueryByNlQuery(PROMPT, { entity: "company" });
+
+    expect(result.query).toStrictEqual(longQuery);
+    expect(result.totalResults).toBeNull();
+    expect(result.searchError?.constructor).toBe(CoresignalError);
+    expect(result.searchError?.message).toMatch(/over 15,000/);
+    expect(result.searchError?.cause).toBeInstanceOf(RangeError);
+    expect(requests).toHaveLength(1);
+  });
+
   test("the query comes back when the count search fails", async () => {
     stubAnswers(json(GENERATED), refused(422, "Sort field is not allowed"));
 
@@ -310,6 +338,16 @@ describe("the generation request", () => {
     expect(thrown).toBeInstanceOf(error);
     expect(thrown).toHaveProperty("message", "Refused");
     expect(requests).toHaveLength(1);
+  });
+
+  test("a 402 hints to add credits", async () => {
+    stubAnswers(refused(402, "Insufficient credits"));
+
+    const thrown = await client()
+      .agenticSearch.getQueryByNlQuery(PROMPT, { entity: "company" })
+      .catch((caught: unknown) => caught);
+
+    expect(thrown).toHaveProperty("hint", "Add more credits to continue.");
   });
 
   test("a threshold of 0 is sent", async () => {

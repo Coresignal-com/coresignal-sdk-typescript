@@ -7,6 +7,8 @@ const config: UserConfig = {
     "types/company-multi-source": "src/types/company-multi-source.ts",
     "types/employee-multi-source": "src/types/employee-multi-source.ts",
     "types/job-multi-source": "src/types/job-multi-source.ts",
+    "types/company-post": "src/types/company-post.ts",
+    "types/employee-post": "src/types/employee-post.ts",
   },
   format: ["esm", "cjs"],
   platform: "node",

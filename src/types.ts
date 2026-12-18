@@ -1,3 +1,24 @@
+import type { PostCompanyResponseModel } from "./types/company-post";
+import type { PostEmployeeResponseModel } from "./types/employee-post";
+
+/**
+ * A company post, as `client.companyPost.collect` returns it: `PostCompanyResponseModel` from
+ * `coresignal/types/company-post`, with the post's ID as a string.
+ */
+export interface CompanyPostRecord extends Omit<PostCompanyResponseModel, "id"> {
+  /** The post's ID, as a string of the digits the API sent, since it is longer than a number holds exactly. */
+  id?: string | null;
+}
+
+/**
+ * An employee post, as `client.employeePost.collect` returns it: `PostEmployeeResponseModel` from
+ * `coresignal/types/employee-post`, with the post's ID as a string.
+ */
+export interface EmployeePostRecord extends Omit<PostEmployeeResponseModel, "id"> {
+  /** The post's ID, as a string of the digits the API sent, since it is longer than a number holds exactly. */
+  id?: string | null;
+}
+
 /** A synonym that semantic search added to the query. */
 export interface InjectedSynonym {
   /** The field the synonym was added to. */

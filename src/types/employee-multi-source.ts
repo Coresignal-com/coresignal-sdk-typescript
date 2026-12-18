@@ -204,6 +204,8 @@ export interface MultiSourceEmployeeFilters {
   updated_at_gte?: string | null;
   /** Latest record update date. */
   updated_at_lte?: string | null;
+  /** 1 returns only deleted profiles, 0 only profiles that are not deleted. Leave it out to get both. */
+  is_deleted?: number | null;
   /** Profile headline. */
   exclude_headline?: string | string[] | null;
   /** Skills inferred from the profile. E.g.: 'Python'. */
@@ -577,6 +579,7 @@ export interface EducationItem {
   institution_url?: string | null;
   institution_website?: string | null;
   institution_name?: string | null;
+  institution_shorthand_name?: string | null;
   institution_id?: number | null;
   institution_full_address?: string | null;
   institution_country_iso2?: string | null;
@@ -590,6 +593,8 @@ export interface EducationItem {
   date_from_year?: number | null;
   date_to_year?: number | null;
   activities_and_societies?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
   order_in_profile?: number | null;
 }
 
@@ -600,6 +605,11 @@ export interface ExperienceItem {
   department?: string | null;
   management_level?: string | null;
   location?: string | null;
+  city?: string | null;
+  state?: string | null;
+  country?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   description?: string | null;
   date_from?: string | null;
   date_from_year?: number | null;
@@ -610,6 +620,7 @@ export interface ExperienceItem {
   duration_months?: number | null;
   company_id?: number | null;
   company_name?: string | null;
+  company_shorthand_name?: string | null;
   company_type?: string | null;
   company_founded_year?: number | null;
   company_followers_count?: number | null;
@@ -644,6 +655,8 @@ export interface ExperienceItem {
   company_offerings?: string[] | null;
   company_is_saas?: number | null;
   company_business_model?: string[] | null;
+  created_at?: string | null;
+  updated_at?: string | null;
   order_in_profile?: number | null;
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "coresignal",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript SDK for the Coresignal API",
   "keywords": [
     "coresignal",
@@ -79,6 +79,26 @@
         "default": "./dist/types/job-multi-source.cjs"
       }
     },
+    "./types/company-post": {
+      "import": {
+        "types": "./dist/types/company-post.d.mts",
+        "default": "./dist/types/company-post.mjs"
+      },
+      "require": {
+        "types": "./dist/types/company-post.d.cts",
+        "default": "./dist/types/company-post.cjs"
+      }
+    },
+    "./types/employee-post": {
+      "import": {
+        "types": "./dist/types/employee-post.d.mts",
+        "default": "./dist/types/employee-post.mjs"
+      },
+      "require": {
+        "types": "./dist/types/employee-post.d.cts",
+        "default": "./dist/types/employee-post.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "typesVersions": {
@@ -100,7 +120,7 @@
   },
   "devDependencies": {
     "@arethetypeswrong/core": "^0.18.5",
-    "@biomejs/biome": "2.6.10",
+    "@biomejs/biome": "2.6.11",
     "@types/node": "^22.20.5",
     "publint": "^0.3.25",
     "tsdown": "^0.23.7",

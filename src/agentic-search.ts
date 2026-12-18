@@ -1,4 +1,4 @@
-import { isObject } from "./core";
+import { isCancel, isObject, transportMessage } from "./core";
 import { CoresignalError } from "./errors";
 import type { SearchEsDslParams } from "./params";
 import type { RequestOptions, SendRequest } from "./request";
@@ -50,7 +50,8 @@ export interface NlQueryResult {
   readonly creditsRemaining: number | null;
   /**
    * The error of the search that counts the matches, or `null` when it succeeded. The query is returned even then,
-   * because generating it was charged.
+   * because generating it was charged. When a `signal` cancels that search, this is a `CoresignalError` with the
+   * signal's `reason` as its `cause`.
    */
   readonly searchError: CoresignalError | null;
 }
@@ -107,9 +108,9 @@ export class AgenticSearch {
    * Generate an Elasticsearch Query DSL query from a prompt and count the records it matches.
    *
    * Agentic Search generates the query without running it, and that request is charged. The function then sends one
-   * Elasticsearch DSL search of the same data to count the matches. That search costs no credits. No record is
-   * collected: pass the query and its sort to the `searchAndCollect` function of that data to collect as many records
-   * as you choose.
+   * Elasticsearch DSL search of the same data to count the matches. That search costs no credits, and when it fails or
+   * a `signal` cancels it, the query is still returned, with the error in `searchError`. No record is collected: pass
+   * the query and its sort to the `searchAndCollect` function of that data to collect as many records as you choose.
    *
    * @param prompt - The records to find, described in plain words.
    * @param params - The mode, the data to search and the synonym threshold.
@@ -142,10 +143,15 @@ export class AgenticSearch {
       const page = await this.#searches[entity].searchEsDsl(query, { sort, items_per_page: 1 }, options);
       totalResults = page.totalResults;
     } catch (error) {
-      if (!(error instanceof CoresignalError)) {
+      if (error instanceof CoresignalError) {
+        searchError = error;
+      } else if (error instanceof RangeError) {
+        searchError = new CoresignalError(error.message, { cause: error });
+      } else if (isCancel(error, options?.signal)) {
+        searchError = new CoresignalError(transportMessage(error), { cause: error });
+      } else {
         throw error;
       }
-      searchError = error;
     }
     return {
       entity,

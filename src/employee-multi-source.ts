@@ -1,7 +1,8 @@
-import { esDslBody, optionalText, pathSegment } from "./core";
-import { bulkIds } from "./data-requests";
+import { checkedQuery, esDslBody, optionalText, pathSegment, searchBody, searchedQuery } from "./core";
+import { bulkIdBatches, bulkIds, bulkRecords, type DataRequests } from "./data-requests";
 import {
   type CollectManyResult,
+  checkedSort,
   collectMany,
   iterAfter,
   iterPreview,
@@ -12,6 +13,8 @@ import {
 import type {
   BulkCollectEsDslParams,
   BulkCollectIdsParams,
+  IterBulkCollectEsDslParams,
+  IterBulkCollectIdsParams,
   IterSearchEsDslPreviewParams,
   IterSearchFilterPreviewParams,
   SearchAndCollectParams,
@@ -45,6 +48,19 @@ export interface EmployeeCollectParams {
   readonly bundle?: readonly MultiSourceEmployeeBundle[] | undefined;
 }
 
+/**
+ * Parameters of {@link EmployeeMultiSource.collectMany}: the fields or bundles to return for each record, and the run's
+ * credit limit.
+ */
+export interface EmployeeCollectManyParams extends EmployeeCollectParams {
+  /**
+   * The most credits the run may be charged, added up from the `x-credits-charged` header of each collect. The run
+   * stops before a collect that would go over it, judged by the charge of the last collect, and returns a
+   * `CreditLimitError` as `stoppedBy`. The first collect is always sent. No limit when omitted.
+   */
+  readonly maxCredits?: number | undefined;
+}
+
 /** Query parameters of {@link EmployeeMultiSource.enrich}: the profile URL, and the fields or bundles to return. */
 export interface EmployeeEnrichParams extends EmployeeCollectParams {
   /** The employee's professional network profile URL. Spaces around it are removed. */
@@ -64,19 +80,22 @@ export type EmployeeSearchAndCollectParams = SearchAndCollectParams & EmployeeCo
  * JSON the API sent; the helpers that send several requests, such as `iterSearchEsDsl`, `collectMany` and
  * `searchAndCollect`, return their own results. Parameters left out are not sent, so the API's own defaults apply. A
  * number in a query or a filter must be finite: `NaN` or `Infinity`, which JSON cannot carry, throws a `RangeError`
- * before anything is sent. Every function also takes request options with `timeout` and `maxRetries`, to override the
- * client's settings for that one request.
+ * before anything is sent. Every function also takes request options for that one request: `timeout` and `maxRetries`
+ * override the client's settings, and `signal` cancels it.
  */
 export class EmployeeMultiSource {
   readonly #send: SendRequest;
+  readonly #dataRequests: DataRequests;
 
   /**
    * Create the endpoint group. The client does this; you do not need to.
    *
    * @param send - The client's request function.
+   * @param dataRequests - The client's `dataRequests` group, which the `iterBulkCollect` functions use.
    */
-  constructor(send: SendRequest) {
+  constructor(send: SendRequest, dataRequests: DataRequests) {
     this.#send = send;
+    this.#dataRequests = dataRequests;
   }
 
   /**
@@ -130,7 +149,7 @@ export class EmployeeMultiSource {
   /**
    * Search employees with an Elasticsearch Query DSL query and get the IDs of the matches.
    *
-   * @param query - The query, written in Elasticsearch Query DSL.
+   * @param query - The query, written in Elasticsearch Query DSL: what the API takes as `query`, not the whole body.
    * @param params - The sort, the page size and the cursor of the page.
    * @param options - Settings that override the client's for this request.
    * @returns The IDs of the matching employees. `nextPageAfter` is the cursor for the next page, or `null` on the last
@@ -143,7 +162,7 @@ export class EmployeeMultiSource {
   ): Promise<ApiResponse<number[]>> {
     return this.#send<number[]>("POST", `${BASE_PATH}/search/es_dsl`, {
       params: { items_per_page: params.items_per_page, after: params.after },
-      body: esDslBody(query, params.sort),
+      body: searchBody(query, params.sort),
       options,
     });
   }
@@ -151,7 +170,7 @@ export class EmployeeMultiSource {
   /**
    * Search employees with an Elasticsearch Query DSL query and get a short preview of each match.
    *
-   * @param query - The query, written in Elasticsearch Query DSL.
+   * @param query - The query, written in Elasticsearch Query DSL: what the API takes as `query`, not the whole body.
    * @param params - The sort, the page, and the snapshot to page through.
    * @param options - Settings that override the client's for this request.
    * @returns A short preview of each matching employee.
@@ -163,7 +182,7 @@ export class EmployeeMultiSource {
   ): Promise<ApiResponse<MultiSourceEmployeePreview[]>> {
     return this.#send<MultiSourceEmployeePreview[]>("POST", `${BASE_PATH}/search/es_dsl/preview`, {
       params: { page: params.page, snapshot: params.snapshot, snapshot_token: params.snapshot_token },
-      body: esDslBody(query, params.sort),
+      body: searchBody(query, params.sort),
       options,
     });
   }
@@ -219,7 +238,7 @@ export class EmployeeMultiSource {
    * Synonyms are injected only into a `match_phrase` on `active_experience_title`, `experience.position_title` or
    * `headline`. Every other part of the query runs unchanged.
    *
-   * @param query - The query, written in Elasticsearch Query DSL.
+   * @param query - The query, written in Elasticsearch Query DSL: what the API takes as `query`, not the whole body.
    * @param params - The sort, the page size, the cursor of the page, and the synonym threshold and boost.
    * @param options - Settings that override the client's for this request.
    * @returns The IDs of the matching employees under `results`, and the synonyms that were added under `metadata`.
@@ -236,7 +255,7 @@ export class EmployeeMultiSource {
         boost: params.boost,
         after: params.after,
       },
-      body: esDslBody(query, params.sort),
+      body: searchBody(query, params.sort),
       options,
     });
   }
@@ -247,7 +266,7 @@ export class EmployeeMultiSource {
    * Each page is one `searchEsDsl` request. The next request continues from the previous page's `nextPageAfter`, until
    * the API sends no more cursor.
    *
-   * @param query - The query, written in Elasticsearch Query DSL.
+   * @param query - The query, written in Elasticsearch Query DSL: what the API takes as `query`, not the whole body.
    * @param params - The sort, how many IDs to get per request, and a `nextPageAfter` cursor to continue from as
    *   `after`. Paging starts on the first page when `after` is omitted.
    * @param options - Settings that override the client's for each request.
@@ -272,7 +291,7 @@ export class EmployeeMultiSource {
    * Page 1 asks for a snapshot and later pages pass its `snapshot_token`, so every page comes from the same results.
    * Paging stops after the page that reaches `totalResults`, at an empty page, or after page 50.
    *
-   * @param query - The query, written in Elasticsearch Query DSL.
+   * @param query - The query, written in Elasticsearch Query DSL: what the API takes as `query`, not the whole body.
    * @param params - The sort, and the most pages to request.
    * @param options - Settings that override the client's for each request.
    * @returns A short preview of each matching employee: loop over it with `for await` for each preview, or over
@@ -348,7 +367,7 @@ export class EmployeeMultiSource {
    * from the previous page's `nextPageAfter`, until the API sends no more cursor. The synonyms that were added are in
    * each page's `metadata`, through `pages()`.
    *
-   * @param query - The query, written in Elasticsearch Query DSL.
+   * @param query - The query, written in Elasticsearch Query DSL: what the API takes as `query`, not the whole body.
    * @param params - The sort, how many IDs to get per request, the synonym threshold and boost, and a `nextPageAfter`
    *   cursor to continue from as `after`. Paging starts on the first page when `after` is omitted.
    * @param options - Settings that override the client's for each request.
@@ -377,18 +396,26 @@ export class EmployeeMultiSource {
    * returns nothing: send long lists in batches, for example one search page at a time with `pages()`.
    *
    * @param employees - Employee IDs, profile URLs or shorthand names, as `collect` takes them.
-   * @param params - The fields or bundles to return for each record.
+   * @param params - The fields or bundles to return for each record, and the most credits the run may be charged.
    * @param options - Settings that override the client's for each request.
-   * @returns The record of each collected ID, the error of each ID that failed, and the IDs not collected.
+   * @returns The record of each collected ID, the error of each ID that failed, the IDs not collected, and the error
+   *   that stopped the run, if any.
    * @throws TypeError When the IDs are given as one string, or as a Map or a plain object, such as a semantic search
    *   page's data, instead of an iterable, or when an ID is not a number or a string.
+   * @throws RangeError When `maxCredits` is not a whole number of 1 or more.
    */
   async collectMany(
     employees: Iterable<number | string>,
-    params: EmployeeCollectParams = {},
+    params: EmployeeCollectManyParams = {},
     options?: RequestOptions,
   ): Promise<CollectManyResult<number | string, MultiSourceEmployeeResponseModel>> {
-    return collectMany((employee) => this.collect(employee, params, options), employees, employeeSegment);
+    return collectMany(
+      (employee) => this.collect(employee, { fields: params.fields, bundle: params.bundle }, options),
+      employees,
+      employeeSegment,
+      params.maxCredits,
+      options?.signal,
+    );
   }
 
   /**
@@ -403,15 +430,17 @@ export class EmployeeMultiSource {
    * records that failed last. A record whose request may have reached the API before the connection failed is listed
    * in `errors` instead, so a resume does not send it again. Each collected record is charged like `collect`.
    *
-   * @param query - The query, written in Elasticsearch Query DSL, without a sort.
-   * @param params - The sort and `maxRecords`, which are required, the request rate, a `resume` to carry on from, and
-   *   the fields or bundles to return for each record.
+   * @param query - The query, written in Elasticsearch Query DSL, without a sort: what the API takes as `query`, not
+   *   the whole body.
+   * @param params - The sort and `maxRecords`, which are required, the request rate, the most credits the run may be
+   *   charged, a `resume` to carry on from, and the fields or bundles to return for each record.
    * @param options - Settings that override the client's for each request.
    * @returns The records in sort order, the errors of records that could not be collected, how many records the query
    *   matched, the credits used, the error that stopped the run, if any, and where to resume.
-   * @throws RangeError When the query has its own sort, `sort` is empty, `maxRecords` is not a whole number of 1 or
-   *   more, `requestsPerSecond` is not greater than 0, or `resume` is `null`, from a run that tried every match, or
-   *   comes from another query or sort.
+   * @throws RangeError When the query has a top-level `query` key or its own sort, is longer than 15,000 bytes as
+   *   compact UTF-8 JSON, `sort` is empty, `maxRecords` or `maxCredits` is not a whole number of 1 or more,
+   *   `requestsPerSecond` is not greater than 0, or `resume` is `null`, from a run that tried every match, or comes
+   *   from another query or sort.
    * @throws RequestValidationError When the API does not accept the query, the sort, `fields` or `bundle` before any
    *   record was collected. Later, it stops the run instead.
    */
@@ -420,11 +449,14 @@ export class EmployeeMultiSource {
     params: EmployeeSearchAndCollectParams,
     options?: RequestOptions,
   ): Promise<SearchAndCollectResult<MultiSourceEmployeeResponseModel>> {
+    checkedSort(checkedQuery(query), params.sort);
+    searchedQuery(query);
     return searchAndCollect(
       (after, pageSize) => this.searchEsDsl(query, { sort: params.sort, items_per_page: pageSize, after }, options),
       (employee) => this.collect(employee, { fields: params.fields, bundle: params.bundle }, options),
       query,
       params,
+      options?.signal,
     );
   }
 
@@ -436,14 +468,15 @@ export class EmployeeMultiSource {
    * records. As in `searchFilter`, a filter set to `null` finds the employees that have no value for it.
    *
    * @param filters - The filters, such as `{ location_country: "Lithuania" }`.
-   * @param params - The sort, `"id"` or `"last_updated"`, and `maxRecords`, which are required, the request rate, a
-   *   `resume` to carry on from, and the fields or bundles to return for each record.
+   * @param params - The sort, `"id"` or `"last_updated"`, and `maxRecords`, which are required, the request rate, the
+   *   most credits the run may be charged, a `resume` to carry on from, and the fields or bundles to return for each
+   *   record.
    * @param options - Settings that override the client's for each request.
    * @returns The records in sort order, the errors of records that could not be collected, how many records the
    *   filters matched, the credits used, the error that stopped the run, if any, and where to resume.
-   * @throws RangeError When `sort` is empty, `maxRecords` is not a whole number of 1 or more, `requestsPerSecond` is
-   *   not greater than 0, `resume` is `null` or comes from other filters or another sort, or a filter is a number that
-   *   is not finite.
+   * @throws RangeError When `sort` is empty, `maxRecords` or `maxCredits` is not a whole number of 1 or more,
+   *   `requestsPerSecond` is not greater than 0, `resume` is `null` or comes from other filters or another sort, or a
+   *   filter is a number that is not finite.
    * @throws RequestValidationError When the API does not accept the filters, the sort, `fields` or `bundle` before any
    *   record was collected. Later, it stops the run instead.
    */
@@ -457,6 +490,7 @@ export class EmployeeMultiSource {
       (employee) => this.collect(employee, { fields: params.fields, bundle: params.bundle }, options),
       filters,
       params,
+      options?.signal,
     );
   }
 
@@ -495,7 +529,7 @@ export class EmployeeMultiSource {
    * this returns to `client.dataRequests.waitForFiles`, then save each file with `client.dataRequests.download`. A
    * request that matches more than 10,000 records fails, so use `limit` for a broad query.
    *
-   * @param query - The query, written in Elasticsearch Query DSL.
+   * @param query - The query, written in Elasticsearch Query DSL: what the API takes as `query`, not the whole body.
    * @param params - The most records to collect, and a `webhook_url` to get notified at when the data request is ready.
    * @param options - Settings that override the client's for this request.
    * @returns The `request_id` of the new request, with status 201.
@@ -513,6 +547,84 @@ export class EmployeeMultiSource {
       body: { es_dsl_query: esDslBody(query, undefined), limit: params.limit, webhook_url: params.webhook_url },
       options,
     });
+  }
+
+  /**
+   * Collect employee records by ID with Bulk Collect, and go through them one by one in a `for await` loop.
+   *
+   * It does in one call what `bulkCollectIds` and `client.dataRequests` do in steps: it starts the request, waits for
+   * its files, downloads each file to a temporary file, deleted after, and gives the records in it. Each ID is
+   * collected once, even when it is given more than once. More than 10,000 IDs are sent as several requests of up to
+   * 10,000, one after another: the next starts only once the loop has gone through the records of the one before, so
+   * leaving the loop early starts no more requests. Each request is charged when it starts, for the records it matches.
+   * A request that matched no records is skipped, and when none matched, it throws a `NoRecordsError`. Once a request
+   * has started, its other errors carry its ID in `requestId`, so `client.dataRequests` can still wait for it and
+   * download its files. A call that a `signal` cancels rejects with the signal's `reason`, without the ID: to keep a
+   * request you may cancel, start it with `bulkCollectIds`, which returns its `request_id`.
+   *
+   * @param employeeIds - The employees' numeric IDs: numbers, or strings of digits.
+   * @param params - Milliseconds between two checks of a request's files and to wait for them before giving up, and a
+   *   function to call after each check that finds them not ready yet.
+   * @param options - Settings that override the client's for each request.
+   * @returns Each record, with the same fields as `collect` returns.
+   * @throws RangeError When an ID is not a positive whole number or a string of its digits, `pollInterval` is not
+   *   greater than 0 and at most 2147483647, or `maxWait` is not greater than 0, before any request.
+   * @throws TypeError When the IDs are given as one string, or as a Map or a plain object, instead of an iterable, or
+   *   when an ID is not a number or a string.
+   * @throws PaymentRequiredError When the account does not have enough credits. With several requests, the records of
+   *   the requests before it have come first.
+   * @throws NoRecordsError When none of the requests matched any records, a `NotFoundError` too.
+   * @throws NotFoundError When one of a request's files is not found, after the records before it.
+   * @throws DOMException A `TimeoutError` when a request's files are not ready after `maxWait` milliseconds. Its
+   *   message names the request.
+   * @throws CoresignalError When a file of a started request cannot be read, such as a damaged file. Its `cause` is the
+   *   error.
+   */
+  async *iterBulkCollectIds(
+    employeeIds: Iterable<number | string>,
+    params: IterBulkCollectIdsParams = {},
+    options?: RequestOptions,
+  ): AsyncGenerator<MultiSourceEmployeeResponseModel, void, undefined> {
+    const starts = bulkIdBatches(employeeIds).map((batch) => () => this.bulkCollectIds(batch, {}, options));
+    yield* bulkRecords<MultiSourceEmployeeResponseModel>(this.#dataRequests, starts, params, options);
+  }
+
+  /**
+   * Collect the employees an Elasticsearch Query DSL query matches with Bulk Collect, one by one in a `for await` loop.
+   *
+   * It does in one call what `bulkCollectEsDsl` and `client.dataRequests` do in steps: it starts the request, waits for
+   * its files, downloads each file to a temporary file, deleted after, and gives the records in it. The request is
+   * charged when it starts, for the records it matches. A request that matches more than 10,000 records fails, so use
+   * `limit` for a broad query. A query that matched no records throws a `NoRecordsError`. Once a request has
+   * started, its other errors carry its ID in `requestId`, so `client.dataRequests` can still wait for it and download
+   * its files. A call that a `signal` cancels rejects with the signal's `reason`, without the ID: to keep a request you
+   * may cancel, start it with `bulkCollectEsDsl`, which returns its `request_id`.
+   *
+   * @param query - The query, written in Elasticsearch Query DSL: what the API takes as `query`, not the whole body.
+   * @param params - The most records to collect, milliseconds between two checks of the request's files and to wait
+   *   for them before giving up, and a function to call after each check that finds them not ready yet.
+   * @param options - Settings that override the client's for each request.
+   * @returns Each record, with the same fields as `collect` returns.
+   * @throws RangeError When the query has a top-level `query` key, `pollInterval` is not greater than 0 and at most
+   *   2147483647, or `maxWait` is not greater than 0, before any request.
+   * @throws PaymentRequiredError When the account does not have enough credits.
+   * @throws APIStatusError With status 409, while an identical request, with the same query and `limit`, is still in
+   *   progress.
+   * @throws NoRecordsError When the query matched no records, a `NotFoundError` too.
+   * @throws NotFoundError When one of the request's files is not found, after the records before it.
+   * @throws RequestValidationError When the query matched more than 10,000 records.
+   * @throws DOMException A `TimeoutError` when the files are not ready after `maxWait` milliseconds. Its message names
+   *   the request.
+   * @throws CoresignalError When a file of the started request cannot be read, such as a damaged file. Its `cause` is
+   *   the error.
+   */
+  async *iterBulkCollectEsDsl(
+    query: Readonly<Record<string, unknown>>,
+    params: IterBulkCollectEsDslParams = {},
+    options?: RequestOptions,
+  ): AsyncGenerator<MultiSourceEmployeeResponseModel, void, undefined> {
+    const start = () => this.bulkCollectEsDsl(query, { limit: params.limit }, options);
+    yield* bulkRecords<MultiSourceEmployeeResponseModel>(this.#dataRequests, [start], params, options);
   }
 }
 

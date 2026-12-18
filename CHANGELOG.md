@@ -4,6 +4,81 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.2.0 - 2026-12-18
+
+### Added
+
+- `correlationId` on `ApiResponse` and on every `APIStatusError`: the ID of the request, from the `x-correlation-id`
+  header, to include when you contact support about a call. It is `null` when the API did not send the header. The
+  debug line of each attempt names that attempt's correlation ID too.
+- `client.companyPost` and `client.employeePost` for Posts: `collect`, `searchEsDsl`, `searchFilter`, their `iter`
+  versions and `collectMany`, with the types of the posts and their filters in `coresignal/types/company-post` and
+  `coresignal/types/employee-post`. Post IDs are longer than a JavaScript number holds exactly: the searches return
+  them as strings, as the API sends them, every function takes a post ID as a string of its digits, and a collected
+  post's `id` is a string of the digits the API sent, as `CompanyPostRecord` and `EmployeePostRecord` in
+  `coresignal/types` type it. A Posts filter does not take `null`. Every field of the filter types carries the API's
+  description of that filter.
+- `iterBulkCollectIds` and `iterBulkCollectEsDsl` on every dataset do a Bulk Collect in one call: they start the
+  request, wait for its files, download each file to a temporary file and give the records one by one in a `for await`
+  loop. Each ID is collected once, and more than 10,000 IDs are sent as several requests of up to 10,000, one after
+  another, each charged when it starts. When nothing matched, they throw the new `NoRecordsError`, a `NotFoundError`;
+  any other 404, such as a file that is not found, stays a plain `NotFoundError`.
+- A `logger` option on the client, such as `console`: the client calls its `debug` once for each attempt at a request,
+  with a readable line and its parts as `LogFields`: the method, the path without its query string, the status or the
+  failure, how long it took, the attempt number and the wait before the next attempt. A line never holds the API key
+  or a body, and an error from the logger never stops a request.
+- `is_deleted` in `MultiSourceCompanyFilters` and `MultiSourceEmployeeFilters`: 1 finds only deleted records, 0 only
+  records that are not deleted. `MultiSourceCompanyResponseModel` types the `processed_at` field.
+- `ExperienceItem` in the multi-source employee types has the `city`, `state`, `country`, `latitude`, `longitude`,
+  `company_shorthand_name`, `created_at` and `updated_at` fields, and `EducationItem` has
+  `institution_shorthand_name`, `created_at` and `updated_at`.
+- `APIStatusError.hint` says what to do next for a 401, 402, 403 or 429, such as checking the API key or getting more
+  credits. `message` stays the API's own, and Node prints `hint` with the error's other fields. It is `null` for any
+  other status.
+- A `fetch` option on the client sends the requests through that function, for example one with a proxy. The client
+  still sends its own URL, API key, identifying headers and timeout, and asks `fetch` not to follow redirects.
+- A `signal` in the options of every call cancels it: the call rejects with the signal's `reason` and is not retried.
+  The request in flight and any wait before a retry, between polls of a Bulk Collect request or between the
+  requests of `searchAndCollect` stop at once. Iterators and the one-call Bulk Collect pass the signal to every
+  request. A `getQueryByNlQuery` call cancelled while it counts the matches returns the query it paid for, with the
+  cancel in `searchError`.
+- `onProgress` in the settings of `waitForFiles`, `iterBulkCollectIds` and `iterBulkCollectEsDsl` is called with a
+  `WaitProgress` after each check that finds a request's files not ready yet: the request's ID, the checks so far and
+  the milliseconds waited. A promise it returns is awaited, and an error it throws ends the wait.
+- `searchAndCollect` and `searchFilterAndCollect` on `client.companyPost` and `client.employeePost` keep the post IDs
+  as strings: they return a `PostSearchAndCollectResult`, whose `resume` is a `PostSearchAndCollectResume`.
+  `SearchAndCollectResult`, `SearchAndCollectResume` and `SearchAndCollectParams` take the type of the IDs as a last,
+  optional type parameter, `number` when it is left out.
+- `maxCredits` on `collectMany`, `searchAndCollect` and `searchFilterAndCollect` of every dataset: the run adds up the
+  `x-credits-charged` header of its collects and stops before a collect that would take them over the limit, judged
+  by the charge of the last collect. The first collect is always sent. The run returns the new `CreditLimitError` as
+  `stoppedBy`, with the IDs it did not collect in `resume` or `notCollected`. `collectMany` takes it in its new
+  parameter types, `CompanyCollectManyParams`, `EmployeeCollectManyParams`, `JobCollectManyParams` and
+  `PostCollectManyParams`, and `searchAndCollect` in `SearchAndCollectParams`.
+- `CollectManyResult.stoppedBy`: the error that stopped a `collectMany` run, or `null`.
+- Recipes in `examples/`: list building, CSV enrichment and bulk export, each a complete program that reads the API key
+  from `CORESIGNAL_API_KEY` and runs with `node` on Node.js 22.18 or newer. The README links them.
+
+### Changed
+
+- `CollectManyResult` has a required `stoppedBy`, so code that builds one itself, such as a test double, must set it:
+  `null` for a run that tried every ID.
+- Every function that takes an Elasticsearch DSL query throws a `RangeError` before any request for a query with a
+  top-level `query` key. That is a whole request body, which the API does not accept: pass the query inside it, such
+  as `query.query`.
+- The search functions, their iterators and `searchAndCollect` throw a `RangeError` before any request for a query
+  longer than 15,000 bytes as compact UTF-8 JSON, the API's limit of 15,000 characters as the SDK counts it. When most
+  of the query is a `terms` list on `id`, the message points to `collectMany` and `bulkCollectIds`. `bulkCollectEsDsl`
+  does not check the length.
+- Before a retry, the client waits a random time between half and all of its backoff delay, which still starts at
+  0.5 seconds and doubles up to 60, so clients that fail together do not retry together. A wait the API asks for
+  with `Retry-After` stays exact.
+
+### Fixed
+
+- A `searchAndCollect` or `searchFilterAndCollect` resume whose `pending` lists the same ID twice collects it once.
+  For Posts, the same post ID written in two forms, such as with leading zeros, counts as one.
+
 ## 0.1.0 - 2026-12-07
 
 ### Added

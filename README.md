@@ -8,7 +8,8 @@
 
 The official TypeScript SDK for the
 [Coresignal API](https://docs.coresignal.com/?utm_source=sdk_readme&utm_medium=referral&utm_campaign=sdk_launch_typescript&utm_content=docs).
-Access multi-source company, employee, and jobs data, plus Agentic Search, without writing the plumbing yourself.
+Access multi-source company, employee, and jobs data, company and employee posts, plus Agentic Search, without
+writing the plumbing yourself.
 
 - One simple function for every API request
 - Responses in JSON, with TypeScript types
@@ -20,14 +21,17 @@ Access multi-source company, employee, and jobs data, plus Agentic Search, witho
 - [Installation](#installation)
 - [Authentication](#authentication)
 - [Quick start](#quick-start)
+- [Recipes](#recipes)
 - [Datasets](#datasets)
 - [Responses](#responses)
 - [Paging](#paging)
 - [Searching and collecting](#searching-and-collecting)
 - [Agentic Search](#agentic-search)
 - [Collecting many records](#collecting-many-records)
+- [Credit limit](#credit-limit)
 - [Bulk Collect](#bulk-collect)
 - [Errors and retries](#errors-and-retries)
+- [Debug log](#debug-log)
 - [Versioning](#versioning)
 - [Support](#support)
 - [About Coresignal](#about-coresignal)
@@ -71,16 +75,53 @@ console.log(company.data.company_name);
 console.log(company.creditsRemaining);
 ```
 
+## Recipes
+
+Complete programs for common tasks, in [`examples/`][examples]:
+
+- [List building][list-building]: search companies by filters, collect each match and write the list to a CSV file.
+- [CSV enrichment][csv-enrichment]: read a CSV file of company websites, add each company's data and write a new CSV
+  file.
+- [Bulk export][bulk-export]: run a Bulk Collect with an Elasticsearch DSL query and save every record as a JSON line.
+
+Each one reads the API key from `CORESIGNAL_API_KEY`. Node.js 22.18 or newer runs a TypeScript file as it is: save a
+recipe in a project that has `coresignal` installed, such as in its `examples/` folder, and run it with `--help` to see
+its arguments:
+
+```bash
+node examples/list-building.mts --help
+```
+
+The searches are free. List building and CSV enrichment collect the Core Company Data bundle, 10 credits a company.
+CSV enrichment makes one request for each row with a website, and a website that matches no company costs nothing.
+Bulk export collects full records, 20 credits a company, and at most 100 companies unless `--limit` says otherwise.
+See [Pricing][pricing]. CSV enrichment looks each website up once, and list building with `--resume-file` carries on
+where the last run stopped instead of paying again for the companies already written.
+
+[examples]: https://github.com/Coresignal-com/coresignal-sdk-typescript/tree/main/examples
+[list-building]: https://github.com/Coresignal-com/coresignal-sdk-typescript/blob/main/examples/list-building.mts
+[csv-enrichment]: https://github.com/Coresignal-com/coresignal-sdk-typescript/blob/main/examples/csv-enrichment.mts
+[bulk-export]: https://github.com/Coresignal-com/coresignal-sdk-typescript/blob/main/examples/bulk-export.mts
+[pricing]: https://docs.coresignal.com/pricing
+
 ## Datasets
 
 Each dataset has its own group on the client, with one function per endpoint. A function takes the record's ID or the
 query first, then an object of the API's parameters, named as in the API, then the request options. A parameter you
-leave out is not sent, so the API's default applies. The request options, `timeout` and `maxRetries`, apply to that one
-request.
+leave out is not sent, so the API's default applies. The request options apply to that one request: `timeout` and
+`maxRetries` override the client's settings, and `signal` cancels it.
 
 Each endpoint function returns an `ApiResponse`: `data` is the response body, and its other fields hold what came with
 it, such as `totalResults` or `creditsRemaining` (see [Responses](#responses)). The helpers that send several requests,
 such as `iterSearchEsDsl`, `collectMany` and `searchAndCollect`, return their own results.
+
+An Elasticsearch DSL query is the query itself, such as `{ match: { company_name: "Example" } }`, not the whole
+request body: a query with a top-level `query` key throws a `RangeError` before any request.
+
+The API limits a query to 15,000 characters. The search functions, their iterators and `searchAndCollect` count the
+query as compact JSON in UTF-8 bytes, so a character outside ASCII counts as two to four, and throw a `RangeError`
+before any request for a longer one; `bulkCollectEsDsl` does not check the length. To get records by ID, use
+`collectMany`, or `bulkCollectIds` for a long list, not a `terms` query on `id`.
 
 ### Multi-source Company Data
 
@@ -142,6 +183,14 @@ await companies.collectMany([12345, 12346, 12347]);
 // Bulk Collect: the API prepares the records as files (see Bulk Collect)
 await companies.bulkCollectIds([12345, 12346, 12347]);
 await companies.bulkCollectEsDsl(query, { limit: 1000 });
+
+// Bulk Collect in one call: the records, one by one (see Bulk Collect)
+for await (const company of companies.iterBulkCollectIds([12345, 12346, 12347])) {
+  // ...
+}
+for await (const company of companies.iterBulkCollectEsDsl(query, { limit: 1000 })) {
+  // ...
+}
 ```
 
 ### Multi-source Employee Data
@@ -199,6 +248,14 @@ await employees.collectMany([67890, 67891, "jane-doe"]);
 // Bulk Collect
 await employees.bulkCollectIds([67890, 67891]);
 await employees.bulkCollectEsDsl(query, { limit: 1000 });
+
+// Bulk Collect in one call
+for await (const employee of employees.iterBulkCollectIds([67890, 67891])) {
+  // ...
+}
+for await (const employee of employees.iterBulkCollectEsDsl(query, { limit: 1000 })) {
+  // ...
+}
 ```
 
 ### Multi-source Jobs Data
@@ -238,28 +295,122 @@ await jobs.collectMany([424242, 424243]);
 // Bulk Collect
 await jobs.bulkCollectIds([424242, 424243]);
 await jobs.bulkCollectEsDsl(query, { limit: 1000 });
+
+// Bulk Collect in one call
+for await (const job of jobs.iterBulkCollectIds([424242, 424243])) {
+  // ...
+}
+for await (const job of jobs.iterBulkCollectEsDsl(query, { limit: 1000 })) {
+  // ...
+}
+```
+
+### Company Posts
+
+Post IDs are longer than a JavaScript number holds exactly. The searches return them as strings, every Posts function
+takes them as strings, and a collected post's `id` is a string of the digits the API sent. Collecting a post costs 1
+credit; the searches are free. Posts have no preview and no Bulk Collect. The Posts filters do not take `null`:
+`searchFilter` and `iterSearchFilter` throw a `RangeError` for one before any request, so leave a filter out to search
+without it. `searchAndCollect` and `searchFilterAndCollect` work as on the multi-source datasets (see
+[Searching and collecting](#searching-and-collecting)) and keep the post IDs as strings, in a
+`PostSearchAndCollectResult` whose `resume` is a `PostSearchAndCollectResume`.
+
+```ts
+import type { PostCompanyFilters } from "coresignal/types/company-post";
+
+const companyPosts = client.companyPost;
+
+// Collect one post
+const post = await companyPosts.collect("7535541960690840123"); // by ID, as the searches return it
+post.data.id; // "7535541960690840123"
+await companyPosts.collect("7535541960690840123", { fields: ["id", "article_body", "date_published"] });
+
+// Search with an Elasticsearch DSL query
+const query = { match: { article_body: "hiring" } };
+const found = await companyPosts.searchEsDsl(query, { sort: ["id"] });
+found.data; // the IDs of the matches, as strings
+
+// Search with filters
+const filters: PostCompanyFilters = { article_body: "hiring", date_published_gte: "2026-01-01" };
+await companyPosts.searchFilter(filters);
+
+// Every search, page after page
+for await (const postId of companyPosts.iterSearchEsDsl(query)) {
+  // ...
+}
+for await (const postId of companyPosts.iterSearchFilter(filters, { sort: "id" })) {
+  // ...
+}
+
+// Collect many posts
+await companyPosts.collectMany(found.data);
+
+// Search and collect in one call
+const run = await companyPosts.searchAndCollect(query, { sort: "id", maxRecords: 100 });
+run.records; // each post under its ID, as a string
+await companyPosts.searchFilterAndCollect(filters, { sort: "last_updated", maxRecords: 100 });
+```
+
+### Employee Posts
+
+The same functions as Company Posts, with the employee posts filters.
+
+```ts
+import type { PostEmployeeFilters } from "coresignal/types/employee-post";
+
+const employeePosts = client.employeePost;
+
+// Collect one post
+await employeePosts.collect("7535547851901280123");
+await employeePosts.collect("7535547851901280123", { fields: ["id", "author_name", "article_body"] });
+
+// Search with an Elasticsearch DSL query
+const query = { match: { article_body: "product launch" } };
+const found = await employeePosts.searchEsDsl(query);
+
+// Search with filters
+const filters: PostEmployeeFilters = { comments_body: "congratulations", date_published_gte: "2026-01-01" };
+await employeePosts.searchFilter(filters);
+
+// Every search, page after page
+for await (const postId of employeePosts.iterSearchEsDsl(query)) {
+  // ...
+}
+for await (const postId of employeePosts.iterSearchFilter(filters)) {
+  // ...
+}
+
+// Collect many posts
+await employeePosts.collectMany(found.data);
+
+// Search and collect in one call
+await employeePosts.searchAndCollect(query, { sort: "id", maxRecords: 100 });
+await employeePosts.searchFilterAndCollect(filters, { sort: "last_updated", maxRecords: 100 });
 ```
 
 ## Responses
 
 A function that sends one request and returns its data, such as `collect` or `searchEsDsl`, returns an `ApiResponse`:
 
-| Field                               | What it holds                                                            |
-| ----------------------------------- | ------------------------------------------------------------------------ |
-| `data`                              | The response body, exactly as the API sent it.                           |
-| `creditsRemaining`                  | Remaining credit balance after this request.                             |
-| `creditsCharged`                    | Credits this request deducted, or `null` when the API did not send them. |
-| `totalResults`, `totalPages`        | Total number of matching results and pages.                              |
-| `nextPageAfter`                     | The cursor for the next page of a search, or `null` on the last page.    |
-| `snapshotToken`                     | The token that keeps preview pages on one snapshot of the results.       |
-| `headers`, `statusCode`, `attempts` | All headers, the status code, and how many times the request was sent.   |
+| Field                               | What it holds                                                              |
+| ----------------------------------- | -------------------------------------------------------------------------- |
+| `data`                              | The response body, exactly as the API sent it.                             |
+| `creditsRemaining`                  | Remaining credit balance after this request.                               |
+| `creditsCharged`                    | Credits this request deducted, or `null` when the API did not send them.   |
+| `totalResults`, `totalPages`        | Total number of matching results and pages.                                |
+| `nextPageAfter`                     | The cursor for the next page of a search, or `null` on the last page.      |
+| `snapshotToken`                     | The token that keeps preview pages on one snapshot of the results.         |
+| `correlationId`                     | The ID of this request, to give support, or `null` when the API sent none. |
+| `headers`, `statusCode`, `attempts` | All headers, the status code, and how many times the request was sent.     |
 
 A header the API did not send gives `null` in these fields and is missing from `headers`, which has every header
-with a lowercase name. `data` holds plain objects and arrays. The types in `coresignal/types/company-multi-source`,
-`coresignal/types/employee-multi-source` and `coresignal/types/job-multi-source` give editors and the compiler the
-field names, and `coresignal/types` holds the types every dataset shares. Every field is optional. Fields named after
-the professional network are left out of the types, but `data` still holds them: read them after casting `data` to
-`Record<string, unknown>`.
+with a lowercase name. `data` holds plain objects and arrays, with one exception: a collected post's `id` is a string,
+so it keeps every digit (see [Company Posts](#company-posts)). The types in `coresignal/types/company-multi-source`,
+`coresignal/types/employee-multi-source`, `coresignal/types/job-multi-source`, `coresignal/types/company-post` and
+`coresignal/types/employee-post` give editors and the compiler the field names, and `coresignal/types` holds the types
+every dataset shares and the types of a collected post, `CompanyPostRecord` and `EmployeePostRecord`. Every field is
+optional. Fields named after the professional network are left out of the types, but `data` still holds them: read
+them after casting `data` to `Record<string, unknown>`.
 
 A value read from `headers` is typed `string | undefined`, as in Node.js's own header types. Every header that
 `headers` lists has a value, so cast it to pass them all on:
@@ -380,8 +531,8 @@ const result = await client.companyMultiSource.searchAndCollect(found.query, { s
 - `entity` is `"employee"`, `"company"` or `"job"`, or `"auto"` to detect it from the prompt. Without it, employee
   data is searched. `threshold`, from 0 to 1, is the minimum similarity for a synonym to be added to the search.
 - Generating the query is charged ([Pricing](https://docs.coresignal.com/pricing)). The search that counts its
-  matches is not. If that search fails, the query is still returned, with the error in `found.searchError` and
-  `found.totalResults` set to `null`.
+  matches is not. If that search fails or is cancelled, the query is still returned, with the error in
+  `found.searchError` and `found.totalResults` set to `null`.
 - `found.query` has no sort. The field the query sorts by is in `found.sort`, or `"_score"` when it names none.
 - `maxRecords: 100` collects the first 100 matches in the order of `found.sort`. They are the top 100 by a field only
   when the prompt asks for that order, such as "the 100 largest software companies in Germany by employee count".
@@ -426,6 +577,7 @@ const result = await client.companyMultiSource.collectMany([12345, 12346, 12347]
 result.records; // Map { 12345 => {...}, 12347 => {...} }
 result.errors; // Map { 12346 => NotFoundError }
 result.notCollected; // the IDs not tried after the run stopped
+result.stoppedBy; // the error that stopped the run, or null
 ```
 
 - Each record is collected once, even when its ID is given twice or in two forms, such as `1` and `"1"`.
@@ -433,6 +585,7 @@ result.notCollected; // the IDs not tried after the run stopped
   `page.data.results ?? []`. A single string, a `Map` or an object that is not iterable throws a `TypeError`.
 - An ID that fails does not stop the others. A `PaymentRequiredError`, `AuthenticationError` or `RateLimitError` does,
   and so does a third `ServerError` in a row: later IDs would fail the same way, so they are listed in `notCollected`.
+  The error that stopped the run is in `result.stoppedBy` too.
 - The results come back when the run ends. Collect long lists in batches, for example, one search page at a time,
   and keep each batch's records before the next page:
 
@@ -449,10 +602,100 @@ for await (const page of client.companyMultiSource.iterSearchEsDsl(query).pages(
 }
 ```
 
+## Credit limit
+
+`collectMany`, `searchAndCollect` and `searchFilterAndCollect` take `maxCredits`, the most credits the run may be
+charged:
+
+```ts
+import { CreditLimitError } from "coresignal";
+
+const query = { match: { company_name: "Example" } };
+const result = await client.companyMultiSource.searchAndCollect(query, {
+  sort: "_score",
+  maxRecords: 1000,
+  maxCredits: 500,
+});
+
+if (result.stoppedBy instanceof CreditLimitError) {
+  console.log(result.stoppedBy.creditsCharged); // the credits the run was charged
+}
+```
+
+- The run adds up the `x-credits-charged` header of its collects. Before each request, it checks whether the credits
+  charged so far plus the charge of the last collect would go over `maxCredits`, and stops without sending it if so.
+- The first collect is always sent, since its charge is not known before. With a `maxCredits` lower than the charge
+  of one record, the run stops after the first record.
+- A stopped run returns a `CreditLimitError` in `result.stoppedBy`. `searchAndCollect` keeps the IDs it did not
+  collect in `result.resume`, and `collectMany` lists them in `result.notCollected`.
+- A collect that fails without a response, such as after a read timeout, may still have been charged but is not
+  counted. `searchAndCollect` stops there; `collectMany` goes on with the next ID.
+- Each run counts only its own charges: a resumed run starts again from 0.
+- Without `maxCredits`, the run has no limit. A `maxCredits` that is not a whole number of 1 or more throws a
+  `RangeError`.
+
 ## Bulk Collect
 
 Bulk Collect gets many records in one request: up to 10,000 records by ID, or the records an Elasticsearch DSL query
-matches. The API prepares them as files. Start a request on a dataset, wait for its files, then save them:
+matches. The API prepares them as files. `iterBulkCollectIds` and `iterBulkCollectEsDsl` do every step in one call and
+give the records one by one, each with the same fields as `collect` returns:
+
+```ts
+import { appendFile } from "node:fs/promises";
+
+for await (const company of client.companyMultiSource.iterBulkCollectEsDsl(query, { limit: 1000 })) {
+  await appendFile("companies.jsonl", `${JSON.stringify(company)}\n`);
+}
+```
+
+- They start the request, wait for its files, download each file to a temporary file, deleted after, and read the
+  records out of it, so a large export is never in memory at once.
+- `iterBulkCollectIds` collects each ID once. More than 10,000 IDs are sent as several requests of up to 10,000, one
+  after another: the next starts only once the loop has gone through the records of the one before, so leaving the
+  loop early starts no more requests. Each request is charged when it starts.
+- A request that fails, such as one the account does not have enough credits for, throws after the records of the
+  requests before it; with several requests, one that matched no records is skipped. When no request matched any
+  records, they throw `NoRecordsError`, a `NotFoundError`, so you can tell an empty result from a failure: any other
+  404, such as a file that is not found, is a plain `NotFoundError`. Once a request has started, its other errors keep
+  their type and carry its ID in `requestId`, so `client.dataRequests` can still wait for it and download its files;
+  `NoRecordsError` has none, since there are no files to download. A file that cannot be read throws a
+  `CoresignalError` with the error as its `cause`.
+
+```ts
+import { NoRecordsError } from "coresignal";
+
+const companies: unknown[] = [];
+try {
+  for await (const company of client.companyMultiSource.iterBulkCollectEsDsl(query, { limit: 100 })) {
+    companies.push(company);
+  }
+} catch (error) {
+  if (!(error instanceof NoRecordsError)) {
+    throw error;
+  }
+}
+```
+
+Pass `onProgress` to see how a wait is going. It is called with a `WaitProgress` after each check that finds a
+request's files not ready yet: the request's `requestId`, the number of checks so far as `polls`, and the milliseconds
+waited as `waited`. A promise it returns is awaited before the next check, and an error it throws ends the wait.
+`waitForFiles` throws that error as it is; here, it comes back as the `cause` of a `CoresignalError` with the request's
+ID in `requestId`. `waitForFiles` takes `onProgress` too:
+
+```ts
+const companies = client.companyMultiSource.iterBulkCollectIds([12345, 12346], {
+  onProgress: ({ requestId, waited }) => {
+    console.log(`Request ${requestId}: not ready after ${Math.round(waited / 1000)} seconds`);
+  },
+});
+
+for await (const company of companies) {
+  console.log(company.id);
+}
+```
+
+To keep the files as the API sends them, run the steps yourself: start a request on a dataset, wait for its files,
+then save them:
 
 ```ts
 import { basename } from "node:path";
@@ -495,17 +738,25 @@ client is created. An invalid argument throws a `RangeError`. IDs of the wrong t
 locked, throw a `TypeError`. When the API answers with an error status, the error is an `APIStatusError`, with the
 API's own message in `message`, and its `statusCode`, `body` and `headers`:
 
-| Error                    | Status                 |
-| ------------------------ | ---------------------- |
-| `RequestValidationError` | 400, 422               |
-| `AuthenticationError`    | 401, 403               |
-| `PaymentRequiredError`   | 402                    |
-| `NotFoundError`          | 404                    |
-| `RateLimitError`         | 429                    |
-| `ServerError`            | 500 and above          |
-| `APIStatusError`         | Any other error status |
+| Error                               | Status                                                                  |
+| ----------------------------------- | ----------------------------------------------------------------------- |
+| `RequestValidationError`            | 400, 422                                                                |
+| `AuthenticationError`               | 401, 403                                                                |
+| `PaymentRequiredError`              | 402                                                                     |
+| `NotFoundError`                     | 404                                                                     |
+| `NoRecordsError`, a `NotFoundError` | 404 when `iterBulkCollectIds` or `iterBulkCollectEsDsl` matched nothing |
+| `RateLimitError`                    | 429                                                                     |
+| `ServerError`                       | 500 and above                                                           |
+| `APIStatusError`                    | Any other error status                                                  |
 
 A `TransportError` means no answer came back, for example because the connection failed.
+
+A 401, 402, 403 or 429 error also has a `hint` that says what to do next, such as checking the API key or getting
+more credits. It is a field of its own, so `message` stays the API's, and Node prints it with the error's other fields.
+Any other error has `hint` set to `null`.
+
+An `APIStatusError` also has `correlationId`, the ID of the request, or `null` when the response did not carry one.
+Include it when you contact support about the call.
 
 ```ts
 import { NotFoundError, PaymentRequiredError } from "coresignal";
@@ -524,10 +775,11 @@ try {
 ```
 
 A request is retried automatically only when it cannot have run: a 429 or 503 response, a refused connection, or a
-connection timeout. The client waits 0.5 seconds before the first retry and doubles the wait each time, up to 60
-seconds. When the API says how long to wait, the client waits that long instead; when that is more than 60 seconds,
-the request is not retried and the error is thrown at once, with the wait in milliseconds in `retryAfter`. Any other
-failure is thrown at once, so your code decides whether to send the request again.
+connection timeout. Before each retry the client waits a random time between half and all of a delay that starts at 0.5
+seconds and doubles each time, up to 60 seconds, so clients that fail together do not all retry at once. When the API
+says how long to wait, the client waits exactly that long instead; when that is more than 60 seconds, the request is not
+retried and the error is thrown at once, with the wait in milliseconds in `retryAfter`. Any other failure is thrown at
+once, so your code decides whether to send the request again.
 
 By default a request is retried up to 2 times, and each step of a request may take up to 60 seconds: waiting for the
 response to start, and each wait for more of it. Change the defaults on the client, or for one request. Durations are
@@ -544,6 +796,63 @@ Node.js's `fetch` gives up connecting after 10 seconds, and the client retries a
 `timeout` of 10 seconds or less can also stop a request while it is still connecting, and such a request is not
 retried, because the client cannot tell whether it reached the API.
 
+## Cancelling a call
+
+Pass an `AbortSignal` as `signal` to cancel a call. An aborted call rejects with the signal's `reason`, as `fetch`
+does, and is not retried. The request in flight stops, and so does any wait before a retry, between polls of a Bulk
+Collect request or between the requests of `searchAndCollect`. Iterators and the one-call Bulk Collect pass the signal
+to every request they send:
+
+```ts
+await client.companyMultiSource.collect(12345, {}, { signal: AbortSignal.timeout(5_000) });
+```
+
+A cancelled `searchAndCollect` or `collectMany` call returns none of the records it collected, though each `collect`
+request was charged. To stop a `searchAndCollect` run early and keep its records, set `maxRecords`, and carry on later
+with `resume`. A `getQueryByNlQuery` call cancelled while it counts the matches still returns the query it paid for,
+with the cancel in `searchError`.
+
+A Bulk Collect request cancelled after it started keeps running in the API, but the one-call Bulk Collect does not
+return its `request_id`. To keep a request you may cancel, start it with `bulkCollectIds` or `bulkCollectEsDsl`, which
+return its `request_id`, and wait for it with `client.dataRequests`.
+
+## Your own fetch
+
+Pass a `fetch` function as `fetch` to send the requests through it, for example one that goes through a proxy. Only
+that client uses it. The client still sends its own URL, API key, identifying headers and timeout with every request,
+and asks `fetch` not to follow redirects, so the API key never goes to another host.
+
+Your function must pass on everything in `init`, adding its own settings to it if it needs any, such as a proxy
+`dispatcher`: `(input, init) => fetch(input, { ...init, dispatcher })`. The timeout, the call's `signal` and the
+redirect setting reach the request only through `init`, so a function that builds a new `init` loses them, and a
+redirect could then take the API key to another host. It must also return a standard `Response` whose `body` is a web
+`ReadableStream`, as the global `fetch` does.
+
+## Debug log
+
+Give the client a `logger`, such as `console`, and it writes one line for each attempt at a request. Without one,
+nothing is written:
+
+```ts
+import { Coresignal } from "coresignal";
+
+const client = new Coresignal({ logger: console });
+await client.companyMultiSource.collect(12345);
+// GET /cdapi/v2/company_multi_source/collect/12345: 429 in 84 ms, attempt 1, retrying in 372 ms { method: 'GET', ... }
+// GET /cdapi/v2/company_multi_source/collect/12345: 200 in 212 ms, attempt 2 { method: 'GET', ... }
+```
+
+When the attempt's answer carries a correlation ID, the line names it after the attempt number, such as
+`attempt 1, correlation ID 8f14e45fceea167a5a36dedd4bea2543`, so the ID of every attempt is in the log, not only the
+last one's.
+
+The client calls the logger's `debug` with the line and its parts, a `LogFields` object: `method`, `path`, `attempt`,
+`statusCode`, `duration` and `retryIn` in milliseconds, `error`, the text of a failure that got no response, and
+`correlationId`. A part that does not apply is `null`. The path is written without its query string, and a collect by
+profile URL or shorthand name shows `<profile>` in its place, so a line never holds what you searched or collected by,
+the API key, or a request or response body. An error the logger throws, or a promise it returns that rejects, is
+ignored, so logging never stops a request.
+
 ## Versioning
 
 The SDK follows [Semantic Versioning](https://semver.org/):
@@ -551,13 +860,14 @@ The SDK follows [Semantic Versioning](https://semver.org/):
 - While the version is 0.x, a release that breaks the SDK's interface raises the minor version. From 1.0.0 on, it
   raises the major version.
 - The interface is the client, its endpoint groups (`CompanyMultiSource`, `EmployeeMultiSource`, `JobMultiSource`,
-  `DataRequests` and `AgenticSearch`), their functions and parameters, `ApiResponse`, `Paginator`, `CollectManyResult`,
-  `SearchAndCollectResult`, `SearchAndCollectResume`, `NlQueryResult`, the types in `coresignal/types` and the error
-  classes.
+  `CompanyPost`, `EmployeePost`, `DataRequests` and `AgenticSearch`), their functions and parameters, `ApiResponse`,
+  `Paginator`, `CollectManyResult`, `SearchAndCollectResult`, `SearchAndCollectResume`, `NlQueryResult`, the types in
+  `coresignal/types` and the error classes.
 - What the SDK generates from the API's specification follows the API: the fields in responses, the filters, the
   `bundle` values and the type names in `coresignal/types/company-multi-source`,
-  `coresignal/types/employee-multi-source` and `coresignal/types/job-multi-source`. When the API adds, removes or
-  renames one of these, the SDK changes with it without a major release.
+  `coresignal/types/employee-multi-source`, `coresignal/types/job-multi-source`, `coresignal/types/company-post` and
+  `coresignal/types/employee-post`. When the API adds, removes or renames one of these, the SDK changes with it without
+  a major release.
 - A function or parameter is removed only after it has been marked `@deprecated`, naming its replacement, and has
   emitted a `DeprecationWarning` for at least one minor release.
 - A Node.js version is dropped only in a minor release, after its end of life.

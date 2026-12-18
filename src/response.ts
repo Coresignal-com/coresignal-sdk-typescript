@@ -29,4 +29,10 @@ export interface ApiResponse<T> {
   readonly nextPageAfter: string | null;
   /** The token that keeps paging on the same snapshot of results. */
   readonly snapshotToken: string | null;
+  /**
+   * The ID of this request, from the `x-correlation-id` header, or `null` when the API did not send it. Include it
+   * when you contact support about this call. Every response the SDK returns has it; it is optional so that an
+   * `ApiResponse` your own code builds, such as a test stub, does not need it.
+   */
+  readonly correlationId?: string | null;
 }

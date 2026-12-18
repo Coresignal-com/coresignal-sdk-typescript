@@ -8,6 +8,8 @@ describe("package exports", () => {
       "AuthenticationError",
       "Coresignal",
       "CoresignalError",
+      "CreditLimitError",
+      "NoRecordsError",
       "NotFoundError",
       "Paginator",
       "PaymentRequiredError",

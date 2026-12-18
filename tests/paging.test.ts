@@ -1,8 +1,12 @@
 import { beforeEach, describe, expect, expectTypeOf, test, vi } from "vitest";
 import {
+  AuthenticationError,
   type CollectManyResult,
+  type CompanyCollectManyParams,
+  type CompanyCollectParams,
   type CompanySearchAndCollectParams,
   type Coresignal,
+  CreditLimitError,
   NotFoundError,
   type Paginator,
   PaymentRequiredError,
@@ -36,6 +40,10 @@ function ids(found: readonly number[], headers: Readonly<Record<string, string>>
 
 function record(id: number, headers: Readonly<Record<string, string>> = {}): Response {
   return Response.json({ id }, { headers });
+}
+
+function charged(id: number, credits: number): Response {
+  return record(id, { "x-credits-charged": String(credits) });
 }
 
 function refused(status: number): Response {
@@ -236,6 +244,7 @@ describe("collecting many records", () => {
     expect(result.records.get("acme")).toStrictEqual({ id: 9, company_name: "Acme" });
     expect(result.errors.size).toBe(0);
     expect(result.notCollected).toStrictEqual([]);
+    expect(result.stoppedBy).toBeNull();
     expect(requests.map((request) => request.url)).toStrictEqual([`${BASE}/collect/3`, `${BASE}/collect/acme`]);
     expectTypeOf(result).toEqualTypeOf<CollectManyResult<number | string, MultiSourceCompanyResponseModel>>();
   });
@@ -278,6 +287,7 @@ describe("collecting many records", () => {
     expect([...result.records.keys()]).toStrictEqual([1, 3]);
     expect(result.errors.get(2)).toBeInstanceOf(NotFoundError);
     expect(result.notCollected).toStrictEqual([]);
+    expect(result.stoppedBy).toBeNull();
   });
 
   test("an ID that collect does not accept is listed without a request", async () => {
@@ -303,7 +313,7 @@ describe("collecting many records", () => {
     expect(requests).toHaveLength(0);
   });
 
-  test("a 402 stops the run and lists the IDs not tried", async () => {
+  test("a 402 stops the run and lists the IDs not tried, with the error in stoppedBy", async () => {
     stubAnswers(record(1), refused(402));
 
     const result = await client().companyMultiSource.collectMany([1, 2, 3, 4]);
@@ -311,15 +321,30 @@ describe("collecting many records", () => {
     expect([...result.records.keys()]).toStrictEqual([1]);
     expect(result.errors.get(2)).toBeInstanceOf(PaymentRequiredError);
     expect(result.notCollected).toStrictEqual([3, 4]);
+    expect(result.stoppedBy).toBeInstanceOf(PaymentRequiredError);
+    expect(result.stoppedBy).toBe(result.errors.get(2));
   });
 
-  test("three server errors in a row stop the run", async () => {
+  test("a 401 stops the run, with the error in stoppedBy", async () => {
+    stubAnswers(refused(401));
+
+    const result = await client().companyMultiSource.collectMany([1, 2]);
+
+    expect(result.errors.get(1)).toBeInstanceOf(AuthenticationError);
+    expect(result.notCollected).toStrictEqual([2]);
+    expect(result.stoppedBy).toBeInstanceOf(AuthenticationError);
+    expect(result.stoppedBy).toBe(result.errors.get(1));
+  });
+
+  test("three server errors in a row stop the run, with the third in stoppedBy", async () => {
     stubAnswers(refused(500), refused(500), refused(500));
 
     const result = await client().companyMultiSource.collectMany([1, 2, 3, 4]);
 
     expect([...result.errors.keys()]).toStrictEqual([1, 2, 3]);
     expect(result.notCollected).toStrictEqual([4]);
+    expect(result.stoppedBy).toBeInstanceOf(ServerError);
+    expect(result.stoppedBy).toBe(result.errors.get(3));
   });
 
   test.each<[string, unknown]>([
@@ -356,6 +381,74 @@ describe("collecting many records", () => {
       TypeError,
     );
     expect(requests).toHaveLength(0);
+  });
+});
+
+describe("collecting many records within maxCredits", () => {
+  test("the run stops before a collect that would go over maxCredits, without sending it", async () => {
+    const requests = stubAnswers(charged(1, 2), charged(2, 2), charged(3, 2));
+
+    const result = await client().companyMultiSource.collectMany([1, 2, 3, 4], { maxCredits: 5 });
+
+    expect(requests.map((request) => request.url)).toStrictEqual([`${BASE}/collect/1`, `${BASE}/collect/2`]);
+    expect([...result.records.keys()]).toStrictEqual([1, 2]);
+    expect(result.errors.size).toBe(0);
+    expect(result.notCollected).toStrictEqual([3, 4]);
+    expect(result.stoppedBy).toBeInstanceOf(CreditLimitError);
+    expect(result.stoppedBy).toMatchObject({ maxCredits: 5, creditsCharged: 4 });
+  });
+
+  test("the first collect is sent whatever maxCredits is", async () => {
+    const requests = stubAnswers(charged(1, 3), charged(2, 3));
+
+    const result = await client().companyMultiSource.collectMany([1, 2], { maxCredits: 1 });
+
+    expect(requests).toHaveLength(1);
+    expect([...result.records.keys()]).toStrictEqual([1]);
+    expect(result.notCollected).toStrictEqual([2]);
+    expect(result.stoppedBy).toBeInstanceOf(CreditLimitError);
+  });
+
+  test("a collect without a charge counts nothing toward maxCredits", async () => {
+    const requests = stubAnswers(charged(1, 2), record(2), charged(3, 2), charged(4, 2));
+
+    const result = await client().companyMultiSource.collectMany([1, 2, 3, 4], { maxCredits: 4 });
+
+    expect(requests).toHaveLength(3);
+    expect(result.notCollected).toStrictEqual([4]);
+    expect(result.stoppedBy).toMatchObject({ creditsCharged: 4 });
+  });
+
+  test("a run that ends within maxCredits is not stopped", async () => {
+    const requests = stubAnswers(charged(1, 2), charged(2, 2));
+
+    const result = await client().companyMultiSource.collectMany([1, 2], { maxCredits: 4 });
+
+    expect(requests).toHaveLength(2);
+    expect(result.notCollected).toStrictEqual([]);
+    expect(result.stoppedBy).toBeNull();
+  });
+
+  test("without maxCredits, no charge stops the run", async () => {
+    const requests = stubAnswers(charged(1, 5000), charged(2, 5000));
+
+    const result = await client().companyMultiSource.collectMany([1, 2]);
+
+    expect(requests).toHaveLength(2);
+    expect(result.stoppedBy).toBeNull();
+  });
+
+  test.each([0, -1, 1.5, Number.NaN])("maxCredits %s is refused before any request", async (maxCredits) => {
+    const requests = stubAnswers(record(1));
+
+    await expect(client().companyMultiSource.collectMany([1], { maxCredits })).rejects.toThrow(
+      new RangeError("maxCredits must be a whole number, 1 or greater."),
+    );
+    expect(requests).toHaveLength(0);
+  });
+
+  test("the collect parameters still type a collectMany call", () => {
+    expectTypeOf<CompanyCollectParams>().toExtend<CompanyCollectManyParams>();
   });
 });
 
@@ -470,12 +563,15 @@ describe("searching and collecting", () => {
   });
 
   test.each<[string, Readonly<Record<string, unknown>>, Readonly<Record<string, unknown>>]>([
-    ["a query with its own sort", { query: QUERY, sort: ["id"] }, { sort: "_score", maxRecords: 1 }],
+    ["a query with its own sort", { ...QUERY, sort: ["id"] }, { sort: "_score", maxRecords: 1 }],
     ["a blank sort", QUERY, { sort: " ", maxRecords: 1 }],
     ["no sort", QUERY, { maxRecords: 1 }],
     ["maxRecords of 0", QUERY, { sort: "_score", maxRecords: 0 }],
     ["a maxRecords that is not whole", QUERY, { sort: "_score", maxRecords: 1.5 }],
     ["requestsPerSecond of 0", QUERY, { sort: "_score", maxRecords: 1, requestsPerSecond: 0 }],
+    ["maxCredits of 0", QUERY, { sort: "_score", maxRecords: 1, maxCredits: 0 }],
+    ["a negative maxCredits", QUERY, { sort: "_score", maxRecords: 1, maxCredits: -1 }],
+    ["a maxCredits that is not whole", QUERY, { sort: "_score", maxRecords: 1, maxCredits: 1.5 }],
     ["a resume from another query", QUERY, { sort: "_score", maxRecords: 1, resume: resumeFrom({ query: {} }) }],
     ["a resume from another sort", QUERY, { sort: "_score", maxRecords: 1, resume: resumeFrom({ sort: "id" }) }],
     ["a finished run's null resume", QUERY, { sort: "_score", maxRecords: 1, resume: null }],
@@ -503,6 +599,96 @@ describe("searching and collecting", () => {
   test("TypeScript refuses a null resume", () => {
     expectTypeOf<{ sort: string; maxRecords: number; resume: null }>().not.toExtend<CompanySearchAndCollectParams>();
     expectTypeOf<{ sort: string; maxRecords: number }>().toExtend<CompanySearchAndCollectParams>();
+  });
+});
+
+describe("searching and collecting within maxCredits", () => {
+  test("the run stops before a collect that would go over maxCredits, with its ID pending", async () => {
+    const requests = stubAnswers(ids([1, 2, 3, 4]), charged(1, 2), charged(2, 2), charged(3, 2));
+
+    const result = await client().companyMultiSource.searchAndCollect(QUERY, {
+      sort: "_score",
+      maxRecords: 4,
+      maxCredits: 5,
+    });
+
+    expect(requests.map((request) => request.url)).toStrictEqual([
+      `${BASE}/search/es_dsl?items_per_page=4`,
+      `${BASE}/collect/1`,
+      `${BASE}/collect/2`,
+    ]);
+    expect(await requests[0]?.json()).toStrictEqual({ query: QUERY, sort: ["_score"] });
+    expect([...result.records.keys()]).toStrictEqual([1, 2]);
+    expect(result.errors.size).toBe(0);
+    expect(result.stoppedBy).toBeInstanceOf(CreditLimitError);
+    expect(result.stoppedBy).toMatchObject({ maxCredits: 5, creditsCharged: 4 });
+    expect(result.resume).toStrictEqual(resumeFrom({ morePages: false, pending: [3, 4] }));
+  });
+
+  test("the first collect is sent whatever maxCredits is", async () => {
+    const requests = stubAnswers(ids([1, 2]), charged(1, 3), charged(2, 3));
+
+    const result = await client().companyMultiSource.searchAndCollect(QUERY, {
+      sort: "_score",
+      maxRecords: 2,
+      maxCredits: 1,
+    });
+
+    expect(requests).toHaveLength(2);
+    expect([...result.records.keys()]).toStrictEqual([1]);
+    expect(result.resume?.pending).toStrictEqual([2]);
+  });
+
+  test("a resumed run counts only its own credits", async () => {
+    const requests = stubAnswers(ids([1, 2, 3]), charged(1, 2), charged(2, 2), charged(3, 2));
+    const params = { sort: "_score", maxRecords: 3, maxCredits: 2 };
+
+    const first = await client().companyMultiSource.searchAndCollect(QUERY, params);
+    const second = await client().companyMultiSource.searchAndCollect(QUERY, {
+      ...params,
+      resume: first.resume ?? undefined,
+    });
+
+    expect(first.resume?.pending).toStrictEqual([2, 3]);
+    expect(requests.map((request) => request.url)).toStrictEqual([
+      `${BASE}/search/es_dsl?items_per_page=3`,
+      `${BASE}/collect/1`,
+      `${BASE}/collect/2`,
+    ]);
+    expect(second.stoppedBy).toBeInstanceOf(CreditLimitError);
+    expect(second.resume?.pending).toStrictEqual([3]);
+  });
+
+  test("a run that reaches maxRecords within maxCredits is not stopped", async () => {
+    const requests = stubAnswers(ids([1, 2, 3]), charged(1, 2), charged(2, 2));
+
+    const result = await client().companyMultiSource.searchAndCollect(QUERY, {
+      sort: "_score",
+      maxRecords: 2,
+      maxCredits: 4,
+    });
+
+    expect(requests).toHaveLength(3);
+    expect(result.stoppedBy).toBeNull();
+    expect(result.resume?.pending).toStrictEqual([3]);
+  });
+
+  test("without maxCredits, no charge stops the run", async () => {
+    stubAnswers(ids([1, 2]), charged(1, 5000), charged(2, 5000));
+
+    const result = await client().companyMultiSource.searchAndCollect(QUERY, { sort: "_score", maxRecords: 2 });
+
+    expect([...result.records.keys()]).toStrictEqual([1, 2]);
+    expect(result.stoppedBy).toBeNull();
+  });
+
+  test("maxCredits below 1 is refused with what it must be", async () => {
+    const requests = stubAnswers();
+
+    await expect(
+      client().companyMultiSource.searchAndCollect(QUERY, { sort: "_score", maxRecords: 1, maxCredits: 0 }),
+    ).rejects.toThrow(new RangeError("maxCredits must be a whole number, 1 or greater."));
+    expect(requests).toHaveLength(0);
   });
 });
 
@@ -541,6 +727,23 @@ describe("searching by filters and collecting", () => {
     expect(requests.map((request) => request.url)).toStrictEqual([
       `${BASE}/search/filter?items_per_page=1&after=cursor-1&sort=id`,
     ]);
+  });
+
+  test("maxCredits stops the run before a collect that would go over it", async () => {
+    const requests = stubAnswers(ids([5, 6]), charged(5, 2), charged(6, 2));
+
+    const result = await client().companyMultiSource.searchFilterAndCollect(
+      { hq_country_iso2: "US" },
+      { sort: "id", maxRecords: 2, maxCredits: 3 },
+    );
+
+    expect(requests.map((request) => request.url)).toStrictEqual([
+      `${BASE}/search/filter?items_per_page=2&sort=id`,
+      `${BASE}/collect/5`,
+    ]);
+    expect(await requests[0]?.json()).toStrictEqual({ hq_country_iso2: "US" });
+    expect(result.stoppedBy).toBeInstanceOf(CreditLimitError);
+    expect(result.resume?.pending).toStrictEqual([6]);
   });
 
   test("a resume from other filters is refused before any request", async () => {
